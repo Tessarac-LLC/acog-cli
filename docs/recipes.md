@@ -16,7 +16,10 @@ acog configure --gateway https://acog.tessarac.com/gateway --default
 acog login
 ```
 
-`acog login` opens your browser. Your device key and refresh token are stored in the
+`acog login` asks for your email address and the 6-digit code we email you (and your
+authenticator code, if your account has one). SSO organizations, and
+`acog login --device`, print a URL and a code to approve on any device instead. Nothing
+opens a browser on this machine. Your device key and refresh token are stored in the
 OS keychain (macOS login keychain, Windows Credential Manager, or the Secret Service on
 Linux); `acog status` shows where.
 
@@ -37,6 +40,35 @@ In `~/.claude/settings.json` (or the project's `.claude/settings.json`):
 Claude Code runs the helper again every `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` and on any
 401/403, so a revoked token is replaced on the next request. Unset
 `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` so they do not take precedence.
+
+## Anthropic SDKs
+
+For a short job, `acog exec` sets `ANTHROPIC_BASE_URL` and `ANTHROPIC_API_KEY` (and the
+OpenAI and ACOG equivalents) for the command:
+
+```bash
+acog exec -- python summarize.py      # Anthropic() reads both variables
+```
+
+The token in the environment is not refreshed while the command runs (5 to 15
+minutes). For a long-running program on a laptop, run `acog proxy` and point the SDK
+at it (`base_url="http://127.0.0.1:18787"`, `api_key=<the local key>`).
+
+A backend service whose platform writes it an identity token file (for example a
+Kubernetes projected service-account token) needs no `acog` at all: the Anthropic
+Python SDK exchanges that token itself when these are set (the console's setup page
+shows the values):
+
+```bash
+ANTHROPIC_BASE_URL=https://acog.tessarac.com/gateway
+ANTHROPIC_FEDERATION_RULE_ID=fdr_…
+ANTHROPIC_ORGANIZATION_ID=org_…
+ANTHROPIC_IDENTITY_TOKEN_FILE=/var/run/secrets/acog/token
+```
+
+With those set, `Anthropic()` needs no API key. `acog token`, `exec` and `proxy` take
+the gateway, rule and organization from the same `ANTHROPIC_*` variables (pass
+`--source k8s:/var/run/secrets/acog/token` for the token), so one set serves both.
 
 ## OpenAI Python SDK
 

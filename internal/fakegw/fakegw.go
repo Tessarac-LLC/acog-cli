@@ -88,7 +88,7 @@ type Server struct {
 	SlowDownNext bool
 	// DevicePolls counts device-flow token requests.
 	DevicePolls int
-	// LoginOrg is the organisation the last sign-in was issued for.
+	// LoginOrg is the organization the last sign-in was issued for.
 	LoginOrg string
 	// LostResponseWindow is how long a rotated refresh token may be
 	// re-presented (60 s). Tests set it to -1 to make any reuse fatal.
@@ -562,18 +562,18 @@ func (s *Server) verifyDPoP(w http.ResponseWriter, r *http.Request, htu string) 
 	return j.Thumbprint(), true
 }
 
-// ---- sign-in (email code, TOTP, organisation choice, SSO, device flow) ----
+// ---- sign-in (email code, TOTP, organization choice, SSO, device flow) ----
 
 const deviceGrant = "urn:ietf:params:oauth:grant-type:device_code"
 
 // Account is a user of the stand-in identity provider.
 type Account struct {
 	TOTP        string // the expected authenticator code; empty = no second factor
-	SSO         bool   // the organisation enforces SSO (email codes refused)
+	SSO         bool   // the organization enforces SSO (email codes refused)
 	Memberships []Membership
 }
 
-// Membership is one organisation of an account.
+// Membership is one organization of an account.
 type Membership struct {
 	OrgID, OrgName string
 	CanUse         bool
@@ -744,7 +744,7 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 	}
 	acct := s.Accounts[l.email]
 	if acct.SSO {
-		oauthErr(w, 400, "sso_required", "your organisation signs in with SSO")
+		oauthErr(w, 400, "sso_required", "your organization signs in with SSO")
 		return
 	}
 	if acct.TOTP != "" {
@@ -778,7 +778,7 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 	s.writeToken(w, tok, life, rt)
 }
 
-// pickOrg resolves the organisation: the one asked for if usable, else the
+// pickOrg resolves the organization: the one asked for if usable, else the
 // only usable one when nothing was asked.
 func pickOrg(ms []Membership, asked string) (string, bool) {
 	var usable []string

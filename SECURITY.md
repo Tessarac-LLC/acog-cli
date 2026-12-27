@@ -17,8 +17,14 @@ manager (`brew upgrade`, `apt`, `dnf`) or download the newest release.
 
 ## What acog protects, and how
 
-- **Sign-in** (`acog login`) uses OAuth 2.1 authorization code with PKCE and a
-  loopback redirect. The refresh token is bound to a device key (DPoP, RFC 9449);
+- **Sign-in** (`acog login`) happens in the terminal: a one-time code emailed to the
+  user (plus a TOTP code when the account has a second factor), or, for SSO
+  organizations and `--device`, the device authorization grant (RFC 8628), approved
+  by the user on any device. `acog` never opens a browser or listens for a redirect.
+  The gateway gives the same answer for unknown email addresses, limits wrong codes,
+  and binds the sign-in to a device key generated for it (DPoP, RFC 9449), so a
+  device code approved elsewhere can only be redeemed by the `acog` that started it.
+  The refresh token is bound to that device key;
   both are kept in the operating system's credential store (macOS keychain, Windows
   Credential Manager, or the Linux Secret Service), or in owner-only files where no
   credential store is reachable. `acog status` shows which.
@@ -35,8 +41,9 @@ manager (`brew upgrade`, `apt`, `dnf`) or download the newest release.
   the token.
 
 Known limits: keys are software keys (not Secure Enclave or TPM); on macOS, other
-programs you run can read keychain items created through `/usr/bin/security`; the
-macOS binaries are not notarized.
+programs you run can read keychain items created through `/usr/bin/security`.
+Device sign-in can be abused by someone who persuades you to approve a code they
+started; approve only codes your own terminal printed.
 
 ## Verifying what you install
 

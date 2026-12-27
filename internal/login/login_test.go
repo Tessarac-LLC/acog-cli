@@ -76,7 +76,7 @@ func singleOrg() *fakegw.Account {
 	return &fakegw.Account{Memberships: []fakegw.Membership{{OrgID: "org_test", OrgName: "Test", CanUse: true}}}
 }
 
-// emailOpts is a default email sign-in on gw for devEmail (one organisation,
+// emailOpts is a default email sign-in on gw for devEmail (one organization,
 // no second factor), answering with the emailed code.
 func emailOpts(gw *fakegw.Server, cl *gwclient.Client, st secrets.Store) Options {
 	if fakegw.Get(gw, func(s *fakegw.Server) *fakegw.Account { return s.Accounts[devEmail] }) == nil {
@@ -239,7 +239,7 @@ func threeOrgs() *fakegw.Account {
 	}}
 }
 
-func TestOrganisationChosen(t *testing.T) {
+func TestOrganizationChosen(t *testing.T) {
 	e := setup(t)
 	e.gw.AddAccount(devEmail, threeOrgs())
 	var o out
@@ -259,7 +259,7 @@ func TestOrganisationChosen(t *testing.T) {
 	}
 }
 
-func TestOrganisationGivenUpFront(t *testing.T) {
+func TestOrganizationGivenUpFront(t *testing.T) {
 	e := setup(t)
 	e.gw.AddAccount(devEmail, threeOrgs())
 	var o out
@@ -268,12 +268,12 @@ func TestOrganisationGivenUpFront(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fakegw.Get(e.gw, func(s *fakegw.Server) string { return s.LoginOrg }); got != "org_a" || strings.Contains(o.String(), "Organisation [") {
+	if got := fakegw.Get(e.gw, func(s *fakegw.Server) string { return s.LoginOrg }); got != "org_a" || strings.Contains(o.String(), "Organization [") {
 		t.Fatalf("org %q; output:\n%s", got, o.String())
 	}
 }
 
-func TestOrganisationGivenButNotUsable(t *testing.T) {
+func TestOrganizationGivenButNotUsable(t *testing.T) {
 	e := setup(t)
 	e.gw.AddAccount(devEmail, threeOrgs())
 	var o out
@@ -282,17 +282,17 @@ func TestOrganisationGivenButNotUsable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(o.String(), "Organisation org_c is not one you can sign in to here.") {
+	if !strings.Contains(o.String(), "Organization org_c is not one you can sign in to here.") {
 		t.Fatalf("output:\n%s", o.String())
 	}
 }
 
-func TestNoUsableOrganisation(t *testing.T) {
+func TestNoUsableOrganization(t *testing.T) {
 	e := setup(t)
 	e.gw.AddAccount(devEmail, &fakegw.Account{Memberships: []fakegw.Membership{{OrgID: "org_c", OrgName: "Gamma\x1b[31m", Reason: "gateway access not enabled"}}})
 	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: io.Discard,
 		In: &terminal{answers: []func() string{mailed(e.gw, devEmail)}}})
-	if err == nil || !strings.Contains(err.Error(), "none of your organisations allows gateway access: Gamma") ||
+	if err == nil || !strings.Contains(err.Error(), "none of your organizations allows gateway access: Gamma") ||
 		!strings.Contains(err.Error(), "gateway access not enabled") {
 		t.Fatalf("got %v", err)
 	}
@@ -324,7 +324,7 @@ func TestEmailLoginWithDPoPNonce(t *testing.T) {
 	e.login(t)
 }
 
-// SSO organisations cannot sign in with an email code: the CLI switches to
+// SSO organizations cannot sign in with an email code: the CLI switches to
 // the device flow with the same device key, and never opens a browser.
 func TestSSOSwitchesToDeviceFlow(t *testing.T) {
 	e := setup(t)

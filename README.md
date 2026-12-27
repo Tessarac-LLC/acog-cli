@@ -5,8 +5,9 @@ gateway, so nothing on your machine or in your CI holds a long-lived API key.
 
 It gets a token from one of:
 
-- **your sign-in**: `acog login` opens your browser once; after that tokens are
-  renewed automatically (developer laptops);
+- **your sign-in**: `acog login` signs you in from the terminal with a code from
+  your email (or, for SSO organizations, a code you approve on any device); after
+  that tokens are renewed automatically (developer laptops);
 - **your platform's workload identity**: GitHub Actions, GitLab CI, Kubernetes
   service accounts, Google Cloud, Azure and AWS (`acog token --source …`);
 - **a registered host key** for machines with no platform identity, such as
@@ -32,7 +33,8 @@ and install it with `sudo apt install ./acog_*.deb` or `sudo dnf install ./acog_
 
 Windows, and any other system: download the archive for your platform from the
 [releases page](https://github.com/Tessarac-LLC/acog-cli/releases), extract it, and
-put `acog` on your `PATH`.
+put `acog` on your `PATH`. Each release also carries a winget manifest; until it is
+listed in the winget repository, use the zip.
 
 Container (for example as a Kubernetes sidecar):
 
@@ -54,7 +56,7 @@ On a laptop:
 
 ```bash
 acog configure --gateway https://acog.tessarac.com/gateway --default
-acog login
+acog login        # asks for your email, then the code we email you
 acog token        # prints a valid gateway token
 ```
 
@@ -74,7 +76,7 @@ on-premises hosts.
 | Command | What it does |
 |---|---|
 | `acog configure` | create or update a profile (gateway URL, organization, rule, default source) |
-| `acog login` / `logout` | sign in with your browser / end the sign-in and delete local credentials |
+| `acog login` / `logout` | sign in from the terminal / end the sign-in and delete local credentials |
 | `acog token` | print a valid token and nothing else (for `apiKeyHelper`, Codex `auth.command`, SDK callables) |
 | `acog exec -- <cmd>` | run a short job with the gateway URL and a token in its environment |
 | `acog proxy` | a local proxy for tools that can only be given a fixed key, and for pod sidecars |
@@ -83,6 +85,36 @@ on-premises hosts.
 
 Token sources (`--source`): `signin` (the default), `registered`, `github-actions`,
 `gitlab:<VAR>`, `k8s:<path>`, `gcp`, `azure`, `aws`, `file:<path>`, `env:<VAR>`.
+
+## Signing in
+
+`acog login` runs entirely in the terminal and never opens a browser:
+
+```text
+$ acog login
+Email: you@example.com
+If you@example.com has an ACOG account, a 6-digit sign-in code is on its way (valid 10 minutes).
+Code from the email: 482913
+Signed in (profile "default"). Device key and refresh token stored in: macOS login keychain
+```
+
+- If your account has a second factor, `acog` then asks for the code from your
+  authenticator app.
+- If you belong to more than one organization, it lists them and asks which one to
+  use; `--org org_…` (or the profile's organization) answers in advance.
+- `--email you@example.com` skips the first question.
+
+**SSO organizations, and `acog login --device`.** An organization that requires its
+own identity provider signs in through that provider's web page, so `acog` switches to
+device sign-in (RFC 8628). It prints a short URL and a code; open the URL on any
+device (a phone is fine), sign in there, check the details, and approve. `acog` waits
+and finishes by itself. This works over SSH and on machines with no browser at all.
+Only approve a code that your own terminal printed: someone who sends you a code to
+approve is trying to sign in as you.
+
+The sign-in is bound to a new device key that never leaves this machine (DPoP,
+RFC 9449). `acog logout` ends it at the gateway and deletes the local credentials.
+Signing in again replaces, and ends, the previous sign-in for that profile.
 
 ## Configuration
 
@@ -103,9 +135,23 @@ serves both. `ANTHROPIC_BASE_URL` is ignored when it points at Anthropic's own A
 | `ACOG_SECRET_STORE` | `auto` (default), `keychain` or `file` |
 | `ACOG_CONFIG_DIR`, `ACOG_STATE_DIR` | override the configuration and cache directories |
 
-Profiles live in your user configuration directory (`~/Library/Application
-Support/acog` on macOS, `~/.config/acog` on Linux, `%AppData%\acog` on Windows),
-readable only by you.
+Profiles live in `config.json` in your user configuration directory
+(`~/Library/Application Support/acog` on macOS, `~/.config/acog` on Linux,
+`%AppData%\acog` on Windows), readable only by you. `acog configure` writes it:
+
+```json
+{
+  "default_profile": "default",
+  "profiles": {
+    "default": {"gateway_url": "https://acog.tessarac.com/gateway"},
+    "ci": {"gateway_url": "https://acog.tessarac.com/gateway", "organization_id": "org_…",
+           "federation_rule_id": "fdr_…", "source": "github-actions"}
+  }
+}
+```
+
+Each profile also has `audience` (the audience requested from platform token
+sources). Use `--profile <name>` or `ACOG_PROFILE` to pick one.
 
 ## Where credentials are kept
 
@@ -120,6 +166,14 @@ readable only by you.
 Keys are software P-256 keys; Secure Enclave and TPM storage are not used. On macOS,
 other programs you run can read keychain items created this way. See
 [SECURITY.md](SECURITY.md).
+
+## Troubleshooting
+
+`acog status` shows the profile, the gateway, where credentials are stored, and
+whether you are signed in or enrolled. [docs/troubleshooting.md](docs/troubleshooting.md)
+lists every message `acog` prints, what it means and what to do. The ACOG
+documentation has the same guide with the console side:
+[Use ACOG without API keys](https://tessarac.com/docs/acog/get-started/acog-cli).
 
 ## Verifying a release
 
@@ -150,8 +204,8 @@ cosign verify-attestation docker.io/tessarac/acog:${v} --type slsaprovenance1 \
 ```
 
 The provenance is produced by the release workflow on GitHub-hosted runners (SLSA
-Build Level 2). The macOS binaries are not notarized; the Homebrew cask removes the
-quarantine flag from the binary after checking it against the cask's SHA-256.
+Build Level 2). The macOS binaries are also signed with Tessarac's Developer ID and
+notarized by Apple.
 
 ## Building and testing
 
@@ -161,8 +215,9 @@ go build ./cmd/acog
 ```
 
 The tests run against an in-process fake gateway (`internal/fakegw`) that checks
-what the real gateway checks: DPoP proofs and nonces, PKCE, refresh-token rotation,
-replay of registered-key assertions, and copied keys.
+what the real gateway checks: DPoP proofs and nonces, sign-in codes bound to the
+device key, refresh-token rotation, replay of registered-key assertions, and copied
+keys.
 
 ## Contributing
 

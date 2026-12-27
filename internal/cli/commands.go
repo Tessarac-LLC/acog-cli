@@ -99,14 +99,14 @@ func (a *App) loginCmd() *cobra.Command {
 	var device bool
 	c := &cobra.Command{
 		Use:   "login",
-		Short: "Sign in from the terminal (email code; SSO organisations approve on any device)",
+		Short: "Sign in from the terminal (email code; SSO organizations approve on any device)",
 		Long: `Sign in from the terminal. Nothing opens a browser on this machine.
 
 By default acog asks for your email address, then for the 6-digit code the
 gateway emails you, then for your authenticator code if your account has a
-second factor, and lets you pick an organisation if you belong to more than one.
+second factor, and lets you pick an organization if you belong to more than one.
 
-If your organisation signs in through SSO, or with --device, acog prints a
+If your organization signs in through SSO, or with --device, acog prints a
 short URL and a code instead: open the URL on any device (a phone is fine),
 sign in there, and approve the code. This also works on a headless machine.`,
 		Args: cobra.NoArgs,

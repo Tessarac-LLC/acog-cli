@@ -6,8 +6,8 @@
 //
 //   - by default the user types their email, the code the identity provider
 //     emails them, a TOTP code if their account has a second factor, and picks
-//     an organisation if they belong to more than one;
-//   - organisations that enforce SSO, and `acog login --device`, use the
+//     an organization if they belong to more than one;
+//   - organizations that enforce SSO, and `acog login --device`, use the
 //     RFC 8628 device authorization grant: the CLI prints a URL and a short
 //     code, and the user approves on any device.
 //
@@ -39,7 +39,7 @@ type Options struct {
 	Store   secrets.Store
 	// Email is the account's address; empty means ask.
 	Email string
-	// OrgID picks the organisation up front; empty means ask if there is a choice.
+	// OrgID picks the organization up front; empty means ask if there is a choice.
 	OrgID string
 	// Device skips the email code and uses the device flow.
 	Device bool
@@ -252,7 +252,7 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 			}
 			req.OrgID = org
 		case "sso_required":
-			o.say("Your organisation signs in through its SSO provider. Continuing with device sign-in.\n")
+			o.say("Your organization signs in through its SSO provider. Continuing with device sign-in.\n")
 			return deviceLogin(ctx, o, dpop)
 		case "invalid_grant":
 			if req.TOTPCode != "" {
@@ -275,7 +275,7 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 	}
 }
 
-// chooseOrg asks which organisation to sign in to. Only organisations the
+// chooseOrg asks which organization to sign in to. Only organizations the
 // user may use the gateway with can be picked; the others are listed with the
 // gateway's reason.
 func chooseOrg(o *Options, p *prompter, ms []gwclient.Membership, asked string) (string, error) {
@@ -286,7 +286,7 @@ func chooseOrg(o *Options, p *prompter, ms []gwclient.Membership, asked string) 
 		}
 	}
 	if asked != "" {
-		o.say("Organisation %s is not one you can sign in to here.\n", gwclient.Clean(asked))
+		o.say("Organization %s is not one you can sign in to here.\n", gwclient.Clean(asked))
 	}
 	if len(usable) == 0 {
 		var why []string
@@ -294,14 +294,14 @@ func chooseOrg(o *Options, p *prompter, ms []gwclient.Membership, asked string) 
 			why = append(why, fmt.Sprintf("%s (%s): %s", m.OrgName, m.OrgID, orText(m.Reason, "no gateway access")))
 		}
 		if len(why) == 0 {
-			return "", errors.New("your account belongs to no organisation with gateway access")
+			return "", errors.New("your account belongs to no organization with gateway access")
 		}
-		return "", errors.New("none of your organisations allows gateway access: " + strings.Join(why, "; "))
+		return "", errors.New("none of your organizations allows gateway access: " + strings.Join(why, "; "))
 	}
 	if len(usable) == 1 && asked == "" {
 		return usable[0].OrgID, nil
 	}
-	o.say("Your account belongs to more than one organisation:\n")
+	o.say("Your account belongs to more than one organization:\n")
 	for i, m := range usable {
 		o.say("  %d. %s (%s)\n", i+1, m.OrgName, m.OrgID)
 	}
@@ -311,7 +311,7 @@ func chooseOrg(o *Options, p *prompter, ms []gwclient.Membership, asked string) 
 		}
 	}
 	for tries := 0; tries < 3; tries++ {
-		a, err := p.ask(fmt.Sprintf("Organisation [1-%d]: ", len(usable)))
+		a, err := p.ask(fmt.Sprintf("Organization [1-%d]: ", len(usable)))
 		if err != nil {
 			return "", err
 		}
@@ -325,7 +325,7 @@ func chooseOrg(o *Options, p *prompter, ms []gwclient.Membership, asked string) 
 		}
 		o.say("Type a number from the list.\n")
 	}
-	return "", errors.New("no organisation chosen")
+	return "", errors.New("no organization chosen")
 }
 
 func orText(s, def string) string {

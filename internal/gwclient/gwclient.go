@@ -344,7 +344,7 @@ func (c *Client) StartEmailLogin(ctx context.Context, email string) (*LoginStart
 	return &out, nil
 }
 
-// Membership is one organisation the signing-in user belongs to.
+// Membership is one organization the signing-in user belongs to.
 type Membership struct {
 	OrgID   string `json:"org_id"`
 	OrgName string `json:"org_name"`
@@ -371,7 +371,7 @@ type LoginRefusal struct {
 func (e *LoginRefusal) Error() string { return e.Err.Error() }
 func (e *LoginRefusal) Unwrap() error { return e.Err }
 
-// VerifyEmailLogin submits the emailed code (and a TOTP code or organisation
+// VerifyEmailLogin submits the emailed code (and a TOTP code or organization
 // when the gateway asked for one), bound to the device key by DPoP.
 func (c *Client) VerifyEmailLogin(ctx context.Context, d *DPoP, in VerifyRequest) (*TokenResponse, error) {
 	resp, body, err := c.postDPoPJSON(ctx, d, "/v1/federation/login/email/verify", in)
