@@ -31,6 +31,9 @@ type RegState struct {
 	Kid              string    `json:"kid"`
 	RolloverInterval int64     `json:"rollover_interval_seconds"`
 	KeyCreatedAt     time.Time `json:"key_created_at"`
+	// Gateway is the gateway the host enrolled with; the host key signs only
+	// for it.
+	Gateway string `json:"gateway"`
 }
 
 // MinRollover is the shortest rollover interval the spec allows (1 h).
@@ -148,8 +151,9 @@ func Enroll(ctx context.Context, d config.Dirs, profile string, c *gwclient.Clie
 	if interval <= 0 {
 		interval = 86400
 	}
+	interval = max(interval, int64(MinRollover/time.Second))
 	st := &RegState{OrgID: resp.OrgID, RuleID: resp.RuleID, LineageID: resp.LineageID, Audience: resp.Audience,
-		Kid: kid, RolloverInterval: interval, KeyCreatedAt: now}
+		Kid: kid, RolloverInterval: interval, KeyCreatedAt: now, Gateway: c.Base}
 	if err := saveRegState(d, profile, st); err != nil {
 		return nil, err
 	}
@@ -186,6 +190,9 @@ func (r *RegisteredFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse,
 	if err != nil {
 		return nil, err
 	}
+	if st.Gateway != r.Client.Base {
+		return nil, fmt.Errorf("this host is enrolled with %s, not %s; use that gateway, or another --profile enrolled here", st.Gateway, r.Client.Base)
+	}
 	if err := r.maybeRollover(ctx, st, false); err != nil {
 		r.log("key rollover did not complete (" + err.Error() + "); using the current key")
 	}
@@ -197,8 +204,17 @@ func (r *RegisteredFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse,
 	if err != nil {
 		return nil, fmt.Errorf("read host key: %w", err)
 	}
-	// The kid comes from the key file itself, never from state.json, so a crash
-	// between promoting a key and saving state cannot mismatch them.
+	t, err := r.exchange(ctx, st, k)
+	if gwclient.IsCode(err, "invalid_grant") {
+		return nil, fmt.Errorf("%w: the host key was refused; if an admin quarantined this lineage (for example after a VM clone), re-enrol with a new code", err)
+	}
+	return t, err
+}
+
+// exchange signs a 5-minute exchange assertion with k. The kid comes from the
+// key itself, never from state.json, so a crash between promoting a key and
+// saving state cannot mismatch them.
+func (r *RegisteredFetcher) exchange(ctx context.Context, st *RegState, k *ecdsa.PrivateKey) (*gwclient.TokenResponse, error) {
 	kj, _ := jose.PublicJWK(&k.PublicKey)
 	now := r.now()
 	a, err := jose.Sign(k, map[string]any{"typ": "acog-exchange+jwt", "kid": kj.Thumbprint()}, map[string]any{
@@ -208,11 +224,7 @@ func (r *RegisteredFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse,
 	if err != nil {
 		return nil, err
 	}
-	t, err := r.Client.ExchangeJWT(ctx, a, st.RuleID, st.OrgID)
-	if gwclient.IsCode(err, "invalid_grant") {
-		return nil, fmt.Errorf("%w: the host key was refused; if an admin quarantined this lineage (for example after a VM clone), re-enrol with a new code", err)
-	}
-	return t, err
+	return r.Client.ExchangeJWT(ctx, a, st.RuleID, st.OrgID)
 }
 
 // Rollover forces a key rollover now (acog enroll --rollover).
@@ -282,12 +294,21 @@ func (r *RegisteredFetcher) maybeRollover(ctx context.Context, st *RegState, for
 	_, err = r.Client.Rollover(ctx, gwclient.RolloverRequest{OrgID: st.OrgID, RuleID: st.RuleID, LineageID: st.LineageID,
 		NewPublicJWK: newPub, Assertion: assertion, NewKeyProof: proof})
 	if err != nil {
-		if gwclient.IsCode(err, "invalid_grant") {
-			// The server refused this pending key for good. Keep the current key;
-			// discard the pending one so the next attempt starts clean.
-			_ = os.Remove(pendingPath)
+		if !gwclient.IsCode(err, "invalid_grant") {
+			return err // transient: keep the pending key and re-send it next time
 		}
-		return err
+		// Refused. If an earlier attempt was acknowledged by the server but the
+		// answer was lost, the server's current key IS the pending key and the
+		// refusal is about the re-send. Ask the server which key it accepts
+		// before discarding anything: an exchange signed by the pending key.
+		if _, xerr := r.exchange(ctx, st, pending); xerr == nil {
+			r.log("the gateway already holds the pending key; promoting it")
+		} else {
+			// The server does not know the pending key: discard it so the next
+			// attempt starts clean, and keep using the current key.
+			_ = os.Remove(pendingPath)
+			return err
+		}
 	}
 	// Acknowledged: promote. current.pem is replaced atomically; a crash
 	// between the rename and the state write only causes one extra rollover.

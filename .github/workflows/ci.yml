@@ -182,9 +182,13 @@ jobs:
 
   # Container image, releases only (vX.Y.Z): built from source, scanned before
   # it is published, then signed and attested like every Tessarac image.
+  # Runs only after the release job succeeded, which also validated the tag
+  # (vX.Y.Z; -rc.N pre-releases publish no image).
   image:
-    if: github.event_name == 'push' && github.ref_type == 'tag' && !contains(github.ref_name, '-')
-    needs: [test, hadolint, deps]
+    if: >-
+      !cancelled() && github.event_name == 'push' && github.ref_type == 'tag'
+      && !contains(github.ref_name, '-') && needs.release.result == 'success'
+    needs: [release]
     permissions:
       contents: read
       id-token: write

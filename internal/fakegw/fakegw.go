@@ -73,6 +73,14 @@ type Server struct {
 	// LostResponseWindow is how long a rotated refresh token may be
 	// re-presented (spec §4.5: 60 s). Tests set it to -1 to make any reuse fatal.
 	LostResponseWindow time.Duration
+	// RefuseRolloverResend refuses an idempotent re-send of an applied
+	// rollover (a stricter server than spec §4.6 requires).
+	RefuseRolloverResend bool
+	// RefuseRollovers refuses every rollover.
+	RefuseRollovers bool
+	// EnrollKid and EnrollInterval override the enrol answer when set.
+	EnrollKid      string
+	EnrollInterval int
 	// AlwaysRevoked makes the data plane refuse every token as revoked.
 	AlwaysRevoked bool
 
@@ -84,10 +92,10 @@ type Server struct {
 
 // UpstreamReq is one request the fake data plane received.
 type UpstreamReq struct {
-	Method, Path, RawQuery string
-	Header                 http.Header
-	Body                   []byte
-	Token                  string
+	Method, Path, RawQuery, Host string
+	Header                       http.Header
+	Body                         []byte
+	Token                        string
 }
 
 type token struct {
@@ -298,7 +306,7 @@ func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	tok := r.Header.Get("x-acog-key")
 	s.mu.Lock()
-	s.Upstream = append(s.Upstream, UpstreamReq{Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery,
+	s.Upstream = append(s.Upstream, UpstreamReq{Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery, Host: r.Host,
 		Header: r.Header.Clone(), Body: body, Token: tok})
 	status, reason := s.check(tok)
 	if s.AlwaysRevoked {
@@ -696,7 +704,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(201)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"organization_id": s.OrgID, "federation_rule_id": ec.ruleID, "lineage_id": l.id,
-		"audience": s.Audience, "kid": in.PublicJWK.Thumbprint(), "rollover_interval_seconds": 86400,
+		"audience": s.Audience, "kid": or(s.EnrollKid, in.PublicJWK.Thumbprint()), "rollover_interval_seconds": orInt(s.EnrollInterval, 86400),
 	})
 }
 
@@ -740,7 +748,15 @@ func (s *Server) handleRollover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// idempotent retry: the parent already rolled to exactly this key
+	if s.RefuseRollovers {
+		oauthErr(w, 400, "invalid_grant", "")
+		return
+	}
 	if child, ok := l.children[parentKid]; ok {
+		if child == newKid && s.RefuseRolloverResend {
+			oauthErr(w, 400, "invalid_grant", "")
+			return
+		}
 		if child == newKid {
 			parent := l.keys[parentKid]
 			if pk, err := parent.PublicKey(); err == nil && a.Verify(pk) == nil {
@@ -811,4 +827,18 @@ func Get[T any](s *Server, f func(*Server) T) T {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return f(s)
+}
+
+func or(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func orInt(a, b int) int {
+	if a != 0 {
+		return a
+	}
+	return b
 }

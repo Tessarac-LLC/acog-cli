@@ -138,3 +138,33 @@ func TestRefusesBadValues(t *testing.T) {
 		t.Fatal("registered kind")
 	}
 }
+
+func TestAssertionSizeBoundary(t *testing.T) {
+	mk := func(n int) string { return "a." + strings.Repeat("b", n-4) + ".c" }
+	if _, err := CheckAssertion(mk(MaxAssertion)); err != nil {
+		t.Fatalf("exactly %d bytes refused: %v", MaxAssertion, err)
+	}
+	if _, err := CheckAssertion(mk(MaxAssertion + 1)); err == nil {
+		t.Fatal("one byte over the limit accepted")
+	}
+}
+
+func TestMetadataRedirectsNotFollowed(t *testing.T) {
+	var hit bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hit = true
+		_, _ = w.Write([]byte(`{"value":"` + jwt + `"}`))
+	}))
+	defer target.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/x", http.StatusFound)
+	}))
+	defer srv.Close()
+	e := DefaultEnv()
+	e.Getenv = func(k string) string {
+		return map[string]string{"ACTIONS_ID_TOKEN_REQUEST_URL": srv.URL + "/t", "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "rt"}[k]
+	}
+	if _, err := assertion(t, "github-actions", e, "aud"); err == nil || hit {
+		t.Fatalf("redirect followed (hit=%v err=%v)", hit, err)
+	}
+}

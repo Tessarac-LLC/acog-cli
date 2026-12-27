@@ -84,7 +84,7 @@ func (k Keyring) os() string { return runtime.GOOS }
 func (k Keyring) Location() string {
 	switch k.os() {
 	case "darwin":
-		return "macOS login keychain (software key)"
+		return "macOS login keychain (software key; other programs you run can read it with /usr/bin/security)"
 	case "windows":
 		return "Windows Credential Manager (software key)"
 	default:

@@ -169,6 +169,10 @@ func (a *App) logoutCmd() *cobra.Command {
 	}
 }
 
+// tokenDeadline bounds `acog token` and `acog exec`: Codex's auth.command is
+// killed after timeout_ms (15 s recommended), so answer, or fail, before that.
+var tokenDeadline = 14 * time.Second
+
 const sourceHelp = "token source: github-actions | gitlab:<VAR> | k8s:<path> | gcp | azure | aws | file:<path> | env:<VAR> | signin | registered"
 
 func (a *App) tokenCmd() *cobra.Command {
@@ -192,7 +196,7 @@ nothing on stdout, if no valid token can be obtained.`,
 				return err
 			}
 			// Codex's auth.command is killed after timeout_ms (15 s recommended).
-			ctx, cancel := withTimeout(cmd.Context(), 14*time.Second)
+			ctx, cancel := withTimeout(cmd.Context(), tokenDeadline)
 			defer cancel()
 			t, err := m.Get(ctx)
 			if err != nil {
@@ -248,7 +252,7 @@ programs should call ` + "`acog token`" + ` or use ` + "`acog proxy`" + `.`,
 			if err != nil {
 				return err
 			}
-			ctx, cancel := withTimeout(cmd.Context(), 14*time.Second)
+			ctx, cancel := withTimeout(cmd.Context(), tokenDeadline)
 			t, err := m.Get(ctx)
 			cancel()
 			if err != nil {
@@ -294,17 +298,29 @@ func (a *App) localProxyKey(name, file string) (string, error) {
 	if err != nil && !errors.Is(err, secrets.ErrNotFound) {
 		return "", fmt.Errorf("read the proxy's local key from %s: %w", st.Location(), err)
 	}
-	k := proxyKeyPrefix + jose.RandomID(32)
-	if err := st.Set(tokens.ProxyKeyItem(name), []byte(k)); err != nil {
-		return "", fmt.Errorf("store the proxy's local key in %s: %w", st.Location(), err)
+	k, err := a.newProxyKey(name)
+	if err != nil {
+		return "", err
 	}
 	a.logf("created the proxy's local key in %s", st.Location())
 	return k, nil
 }
 
+func (a *App) newProxyKey(name string) (string, error) {
+	st, err := a.store()
+	if err != nil {
+		return "", err
+	}
+	k := proxyKeyPrefix + jose.RandomID(32)
+	if err := st.Set(tokens.ProxyKeyItem(name), []byte(k)); err != nil {
+		return "", fmt.Errorf("store the proxy's local key in %s: %w", st.Location(), err)
+	}
+	return k, nil
+}
+
 func (a *App) proxyCmd() *cobra.Command {
 	var source, listen, keyFile string
-	var showKey bool
+	var showKey, rotateKey bool
 	c := &cobra.Command{
 		Use:   "proxy",
 		Short: "Run a loopback proxy that adds ACOG tokens for clients that only take a static key",
@@ -325,6 +341,18 @@ gateway with a fresh ACOG token, retrying once if that token was revoked.
 			if err != nil {
 				return err
 			}
+			if rotateKey {
+				if keyFile != "" {
+					return errors.New("--rotate-key changes the key in the keychain; with --local-key-file, replace the file instead")
+				}
+				k, err := a.newProxyKey(name)
+				if err != nil {
+					return err
+				}
+				a.logf("new local key stored; update every client that uses the proxy")
+				_, err = fmt.Fprintln(a.Stdout, k)
+				return err
+			}
 			key, err := a.localProxyKey(name, keyFile)
 			if err != nil {
 				return err
@@ -343,6 +371,9 @@ gateway with a fresh ACOG token, retrying once if that token was revoked.
 				return err
 			}
 			ln, err := proxy.Listen(listen)
+			if errors.Is(err, syscall.EADDRINUSE) {
+				return fmt.Errorf("%w\n%s is already in use. If it is not another acog proxy you started, another program (possibly another user on this machine) holds the port, and any client that sent requests there may have handed it the local key: run `acog proxy --rotate-key`, update your clients, and choose another --listen port or a unix: socket", err, listen)
+			}
 			if err != nil {
 				return err
 			}
@@ -366,6 +397,7 @@ gateway with a fresh ACOG token, retrying once if that token was revoked.
 	c.Flags().StringVar(&listen, "listen", "127.0.0.1:18787", "loopback address, or unix:<path> for a 0600 Unix socket")
 	c.Flags().StringVar(&keyFile, "local-key-file", "", "read the local key from this 0600 file (sidecars) instead of the keychain")
 	c.Flags().BoolVar(&showKey, "show-key", false, "print the local key to configure in the client, then exit")
+	c.Flags().BoolVar(&rotateKey, "rotate-key", false, "replace the local key (after it may have been exposed), print the new one, then exit")
 	return c
 }
 

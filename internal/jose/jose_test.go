@@ -1,7 +1,13 @@
 package jose
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"strings"
 	"testing"
 )
@@ -103,5 +109,45 @@ func TestPrivateKeyPEMRoundTrip(t *testing.T) {
 	}
 	if _, err := ParsePrivateKey([]byte("junk")); err == nil {
 		t.Fatal("parsed junk")
+	}
+}
+
+// Red-team finding 5: the header is swapped AND validly re-signed, so only the
+// alg/crit checks can refuse it.
+func TestVerifyRefusesValidlySignedForgedHeaders(t *testing.T) {
+	k, _ := GenerateKey()
+	for name, hdr := range map[string]string{
+		"none":  `{"alg":"none"}`,
+		"HS256": `{"alg":"HS256"}`,
+		"ES384": `{"alg":"ES384"}`,
+		"crit":  `{"alg":"ES256","crit":["exp"]}`,
+	} {
+		input := b64.EncodeToString([]byte(hdr)) + "." + b64.EncodeToString([]byte(`{"a":1}`))
+		digest := sha256.Sum256([]byte(input))
+		r, s, _ := ecdsa.Sign(rand.Reader, k, digest[:])
+		sig := make([]byte, 64)
+		r.FillBytes(sig[:32])
+		s.FillBytes(sig[32:])
+		p, err := Parse(input + "." + b64.EncodeToString(sig))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.Verify(&k.PublicKey); err == nil {
+			t.Fatalf("%s: validly signed forged header accepted", name)
+		}
+	}
+}
+
+func TestPublicJWKRefusesOtherCurves(t *testing.T) {
+	k384, _ := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if _, err := PublicJWK(&k384.PublicKey); err == nil {
+		t.Fatal("P-384 key accepted")
+	}
+	if _, err := (JWK{Kty: "EC", Crv: "P-384", X: "a", Y: "b"}).PublicKey(); err == nil {
+		t.Fatal("P-384 JWK accepted")
+	}
+	der, _ := x509.MarshalPKCS8PrivateKey(k384)
+	if _, err := ParsePrivateKey(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})); err == nil {
+		t.Fatal("P-384 private key accepted")
 	}
 }

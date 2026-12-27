@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,7 +34,11 @@ type rig struct {
 	gw   *fakegw.Server
 	addr string // proxy host:port
 	ln   net.Listener
+	mu   sync.Mutex
+	logs []string
 }
+
+func (r *rig) logged() string { r.mu.Lock(); defer r.mu.Unlock(); return strings.Join(r.logs, "\n") }
 
 func newRig(t *testing.T) *rig {
 	t.Helper()
@@ -43,7 +48,9 @@ func newRig(t *testing.T) *rig {
 	cl := gwclient.New(gw.GatewayURL(), "t")
 	m := &tokens.Manager{Profile: "p", Dirs: config.Dirs{Config: d, State: d}, Client: cl,
 		Fetcher: &tokens.AssertionFetcher{Source: src{gw}, Audience: gw.Audience, RuleID: gw.RuleID, OrgID: gw.OrgID, Client: cl}}
-	h, err := New(Options{Upstream: gw.GatewayURL() + "/gateway", LocalKey: localKey, Tokens: m})
+	r := &rig{gw: gw}
+	h, err := New(Options{Upstream: gw.GatewayURL() + "/gateway", LocalKey: localKey, Tokens: m,
+		Log: func(s string) { r.mu.Lock(); r.logs = append(r.logs, s); r.mu.Unlock() }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +61,8 @@ func newRig(t *testing.T) *rig {
 	srv := Server(h)
 	go func() { _ = srv.Serve(ln) }()
 	t.Cleanup(func() { srv.Close() })
-	return &rig{gw: gw, addr: ln.Addr().String(), ln: ln}
+	r.addr, r.ln = ln.Addr().String(), ln
+	return r
 }
 
 func (r *rig) upstream() []fakegw.UpstreamReq {
@@ -346,5 +354,85 @@ func TestNewRefusesShortKeyAndBadUpstream(t *testing.T) {
 	}
 	if _, err := New(Options{Upstream: "http://gw.example", LocalKey: localKey}); err == nil {
 		t.Fatal("plain-http non-loopback upstream accepted")
+	}
+}
+
+// Red-team finding 5 (proxy survivors) and findings 13, 17, 18.
+func TestProxyGuardsPrecisely(t *testing.T) {
+	r := newRig(t)
+	key := "Authorization: Bearer " + localKey + "\r\n"
+	for name, c := range map[string]struct{ req, want string }{
+		"connect-authority-form": {"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n" + key + "\r\n", " 405 "},
+		"connect-origin-form":    {"CONNECT /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n" + key + "\r\n", " 405 "},
+		"raw-backslash":          {"GET /v1\\..\\orgs HTTP/1.1\r\nHost: 127.0.0.1\r\n" + key + "\r\n", " 400 "},
+		"encoded-nul":            {"GET /v1/a%00b HTTP/1.1\r\nHost: 127.0.0.1\r\n" + key + "\r\n", " 400 "},
+		"double-encoding":        {"GET /v1/%252e%252e/orgs HTTP/1.1\r\nHost: 127.0.0.1\r\n" + key + "\r\n", " 400 "},
+		"semicolon-segment":      {"GET /v1/..;/orgs HTTP/1.1\r\nHost: 127.0.0.1\r\n" + key + "\r\n", " 400 "},
+		"encoded-semicolon":      {"GET /v1/x%3bjsessionid HTTP/1.1\r\nHost: 127.0.0.1\r\n" + key + "\r\n", " 400 "},
+		"semicolon-query":        {"GET /v1/models?a=1;b=2 HTTP/1.1\r\nHost: 127.0.0.1\r\n" + key + "\r\n", " 400 "},
+		"bad-escape-query":       {"GET /v1/models?c=%zz HTTP/1.1\r\nHost: 127.0.0.1\r\n" + key + "\r\n", " 400 "},
+	} {
+		if got := r.raw(t, c.req); !strings.Contains(got, c.want) {
+			t.Errorf("%s: %q, want%s", name, got, c.want)
+		}
+	}
+	if n := len(r.upstream()); n != 0 {
+		t.Fatalf("%d refused requests reached the gateway", n)
+	}
+	logs := r.logged()
+	if !strings.Contains(logs, "refused 405 CONNECT") || !strings.Contains(logs, "refused 400 GET /v1/a") {
+		t.Fatalf("refusals not logged:\n%s", logs)
+	}
+	if strings.Contains(logs, localKey) {
+		t.Fatal("the local key was logged")
+	}
+}
+
+func TestProxyStripsHopAndIdentityHeadersAndRewritesHost(t *testing.T) {
+	r := newRig(t)
+	resp := r.do(t, "POST", "/v1/messages", map[string]string{"X-Api-Key": localKey,
+		"Proxy-Authorization": "Basic Zm9vOmJhcg==", "Forwarded": "for=1.2.3.4", "X-Real-Ip": "1.2.3.4",
+		"X-Forwarded-Host": "evil", "X-Forwarded-Proto": "http", "Api-Key": localKey}, "{}")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	u := r.upstream()[0]
+	for _, h := range []string{"Proxy-Authorization", "Forwarded", "X-Real-Ip", "X-Forwarded-Host", "X-Forwarded-Proto", "Api-Key"} {
+		if u.Header.Get(h) != "" {
+			t.Errorf("%s forwarded upstream", h)
+		}
+	}
+	if want := strings.TrimPrefix(r.gw.GatewayURL(), "http://"); u.Host != want {
+		t.Fatalf("upstream Host %q, want the gateway's %q", u.Host, want)
+	}
+}
+
+func TestProxyKeepsQueryExceptKey(t *testing.T) {
+	r := newRig(t)
+	resp := r.do(t, "GET", "/v1/models?b=2&a=1&key="+localKey+"&c=%20x&key=", map[string]string{}, "")
+	if resp.StatusCode != 401 { // a key= that is empty or different refuses the request
+		t.Fatalf("an empty key= slot must fail the key check, got %d", resp.StatusCode)
+	}
+	resp = r.do(t, "GET", "/v1/models?b=2&a=1&key="+localKey+"&c=%20x", map[string]string{}, "")
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if got := r.upstream()[0].RawQuery; got != "b=2&a=1&c=%20x" {
+		t.Fatalf("upstream query %q", got)
+	}
+}
+
+// A 401 that is not token_revoked/token_expired is the gateway's answer and is
+// not retried.
+func TestNoRetryOnOtherUnauthorized(t *testing.T) {
+	r := newRig(t)
+	r.do(t, "POST", "/v1/messages", map[string]string{"X-Api-Key": localKey}, "{}")
+	r.gw.Set(func(s *fakegw.Server) { s.UpstreamStatus = 401 })
+	resp := r.do(t, "POST", "/v1/messages", map[string]string{"X-Api-Key": localKey}, "{}")
+	if resp.StatusCode != 401 {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if n := len(r.upstream()); n != 2 {
+		t.Fatalf("a plain 401 was retried: %d upstream requests", n)
 	}
 }

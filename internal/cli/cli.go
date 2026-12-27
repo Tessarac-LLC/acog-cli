@@ -8,11 +8,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
+	"github.com/Tessarac-LLC/acog-cli/internal/fsutil"
 	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
 	"github.com/Tessarac-LLC/acog-cli/internal/secrets"
 	"github.com/Tessarac-LLC/acog-cli/internal/sources"
@@ -62,12 +64,45 @@ func (a *App) load() (string, config.Profile, error) {
 	return config.Resolve(f, a.profileFlag, a.over)
 }
 
+// store opens the secret store. With "auto", the first choice made on this
+// machine (keychain or file) is recorded in <config>/secret-store and used
+// from then on: a later run that cannot reach the keychain (SSH, cron, a
+// systemd unit without a D-Bus session) fails with an explanation instead of
+// silently using an empty file store and losing the sign-in and proxy key.
 func (a *App) store() (secrets.Store, error) {
 	mode := a.storeFlag
 	if mode == "" {
 		mode = os.Getenv("ACOG_SECRET_STORE")
 	}
-	return secrets.Open(mode, filepath.Join(a.Dirs.Config, "secrets"))
+	dir := filepath.Join(a.Dirs.Config, "secrets")
+	if mode != "" && mode != "auto" {
+		return secrets.Open(mode, dir)
+	}
+	marker := filepath.Join(a.Dirs.Config, "secret-store")
+	if b, err := os.ReadFile(marker); err == nil {
+		switch rec := strings.TrimSpace(string(b)); rec {
+		case "keychain":
+			st, err := secrets.Open("keychain", dir)
+			if err != nil {
+				return nil, fmt.Errorf("%w; this machine's acog secrets are in the OS keychain (recorded in %s), which this session cannot reach. Run acog from a session with keychain access, or pass --secret-store file to use a separate file store", err, marker)
+			}
+			return st, nil
+		case "file":
+			return secrets.Open("file", dir)
+		}
+	}
+	st, err := secrets.Open("auto", dir)
+	if err != nil {
+		return nil, err
+	}
+	rec := "file"
+	if st.Kind() == secrets.KindKeychain {
+		rec = "keychain"
+	}
+	if err := fsutil.WriteFileAtomic(marker, []byte(rec+"\n"), 0o600); err != nil {
+		return nil, err
+	}
+	return st, nil
 }
 
 // manager builds the token manager for a source spec.

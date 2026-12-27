@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,7 +14,9 @@ import (
 
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
 	"github.com/Tessarac-LLC/acog-cli/internal/fakegw"
+	"github.com/Tessarac-LLC/acog-cli/internal/lock"
 	"github.com/Tessarac-LLC/acog-cli/internal/sources"
+	"github.com/Tessarac-LLC/acog-cli/internal/tokens"
 )
 
 type harness struct {
@@ -251,5 +254,113 @@ func TestTokenFromAnthropicEnv(t *testing.T) {
 	code, out, errOut := h.run(t, "", "token", "--source", "k8s:"+h.tokenFile(t))
 	if code != 0 || !strings.HasPrefix(out, "acog_fat_") {
 		t.Fatalf("ANTHROPIC_* env: %d %q %s", code, out, errOut)
+	}
+}
+
+// Red-team finding 8: a squatted proxy port is explained, and the local key
+// can be rotated.
+func TestProxyBusyPortAndRotateKey(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	_, k1, _ := h.run(t, "", "proxy", "--show-key")
+	squat, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer squat.Close()
+	code, _, errOut := h.run(t, "", "proxy", "--listen", squat.Addr().String())
+	if code == 0 || !strings.Contains(errOut, "--rotate-key") {
+		t.Fatalf("busy port: %d %s", code, errOut)
+	}
+	code, k2, _ := h.run(t, "", "proxy", "--rotate-key")
+	_, k3, _ := h.run(t, "", "proxy", "--show-key")
+	if code != 0 || k2 == k1 || k3 != k2 || !strings.HasPrefix(k2, "acogproxy_") {
+		t.Fatalf("rotate: %d old %q new %q shown %q", code, k1, k2, k3)
+	}
+}
+
+// Red-team finding 10: once a store is recorded, it is used from then on.
+func TestRecordedSecretStoreIsUsed(t *testing.T) {
+	h := newHarness(t)
+	t.Setenv("ACOG_SECRET_STORE", "")
+	if err := os.MkdirAll(h.dirs.Config, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h.dirs.Config, "secret-store"), []byte("file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.configure(t)
+	if code, _, e := h.run(t, "", "login"); code != 0 {
+		t.Fatal(e)
+	}
+	_, out, _ := h.run(t, "", "status")
+	if !strings.Contains(out, "owner-only files") || !strings.Contains(out, "signed in:      true") {
+		t.Fatalf("recorded file store not used: %s", out)
+	}
+}
+
+// Red-team finding 9: a damaged registered-key state does not crash status.
+func TestStatusSurvivesShortKid(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	dir := filepath.Join(h.dirs.Config, "registered", "default")
+	_ = os.MkdirAll(dir, 0o700)
+	_ = os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{"lineage_id":"lin_x","kid":""}`), 0o600)
+	if code, out, e := h.run(t, "", "status"); code != 0 || !strings.Contains(out, "lin_x") {
+		t.Fatalf("status: %d %s %s", code, out, e)
+	}
+}
+
+// Red-team finding 5: `acog token` answers within its deadline even when the
+// gateway hangs, exits non-zero, and prints nothing on stdout.
+func TestTokenDeadline(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	old := tokenDeadline
+	tokenDeadline = 700 * time.Millisecond
+	t.Cleanup(func() { tokenDeadline = old })
+	h.gw.Set(func(s *fakegw.Server) { s.ExchangeDelay = 3 * time.Second })
+	start := time.Now()
+	code, out, _ := h.run(t, "", "token", "--source", "k8s:"+h.tokenFile(t))
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("took %s past a %s deadline", d, tokenDeadline)
+	}
+	if code == 0 || out != "" {
+		t.Fatalf("code %d stdout %q", code, out)
+	}
+}
+
+func TestLocalKeyFileMustBeOwnerOnly(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	p := filepath.Join(t.TempDir(), "k")
+	_ = os.WriteFile(p, []byte(strings.Repeat("k", 40)), 0o644)
+	code, _, errOut := h.run(t, "", "proxy", "--local-key-file", p, "--show-key")
+	if code == 0 || !strings.Contains(errOut, "chmod 600") {
+		t.Fatalf("world-readable key file accepted: %d %s", code, errOut)
+	}
+	_ = os.Chmod(p, 0o600)
+	if code, out, _ := h.run(t, "", "proxy", "--local-key-file", p, "--show-key"); code != 0 || strings.TrimSpace(out) != strings.Repeat("k", 40) {
+		t.Fatalf("0600 key file refused: %d %q", code, out)
+	}
+}
+
+func TestEnrollRolloverTakesProfileLock(t *testing.T) {
+	h := newHarness(t)
+	h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default")
+	if code, _, e := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-"); code != 0 {
+		t.Fatal(e)
+	}
+	old := tokens.LockWait
+	tokens.LockWait = 300 * time.Millisecond
+	t.Cleanup(func() { tokens.LockWait = old })
+	l, err := lock.Acquire(context.Background(), tokens.LockPath(h.dirs, "default"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, _, errOut := h.run(t, "", "enroll", "--rollover")
+	l.Release()
+	if code == 0 || !strings.Contains(errOut, "busy") {
+		t.Fatalf("rollover ran without the profile lock: %d %s", code, errOut)
 	}
 }

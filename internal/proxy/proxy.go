@@ -95,7 +95,9 @@ func New(o Options) (http.Handler, error) {
 	tr := o.Transport
 	if tr == nil {
 		tr = &http.Transport{
-			Proxy:                 nil, // never route through an ambient HTTP(S)_PROXY with our token
+			// An HTTPS_PROXY (corporate egress) only sees a CONNECT tunnel; the
+			// token travels inside TLS to the gateway.
+			Proxy:                 http.ProxyFromEnvironment,
 			ForceAttemptHTTP2:     true,
 			MaxIdleConnsPerHost:   16,
 			IdleConnTimeout:       90 * time.Second,
@@ -122,6 +124,25 @@ func (h *handler) log(s string) {
 	}
 }
 
+// refuse answers a refused request and logs one line (status, method, path and
+// reason; never headers, the query, or the body).
+func (h *handler) refuse(w http.ResponseWriter, r *http.Request, status int, msg string) {
+	h.log(fmt.Sprintf("refused %d %s %s: %s", status, printable(r.Method), printable(r.URL.Path), msg))
+	refuse(w, status, msg)
+}
+
+func printable(s string) string {
+	if len(s) > 200 {
+		s = s[:200] + "…"
+	}
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
 func refuse(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -145,12 +166,13 @@ func loopbackHost(hostport string) bool {
 // safePath refuses paths that could address something outside the gateway
 // prefix once an upstream server decodes and normalizes them.
 func safePath(r *http.Request) bool {
+	// A raw backslash never appears in raw: EscapedPath encodes it as %5C.
 	raw := r.URL.EscapedPath()
-	if !strings.HasPrefix(raw, "/") || strings.Contains(raw, "//") || strings.ContainsRune(raw, '\\') {
+	if !strings.HasPrefix(raw, "/") || strings.Contains(raw, "//") || strings.ContainsRune(raw, ';') {
 		return false
 	}
 	low := strings.ToLower(raw)
-	for _, bad := range []string{"%2e", "%2f", "%5c", "%00", "%25"} {
+	for _, bad := range []string{"%2e", "%2f", "%5c", "%00", "%25", "%3b"} {
 		if strings.Contains(low, bad) {
 			return false
 		}
@@ -194,22 +216,25 @@ func (h *handler) localKeyOK(r *http.Request) bool {
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.Method == http.MethodConnect:
-		refuse(w, http.StatusMethodNotAllowed, "CONNECT is not supported; the upstream is fixed")
+		h.refuse(w, r, http.StatusMethodNotAllowed, "CONNECT is not supported; the upstream is fixed")
 		return
 	case !strings.HasPrefix(r.RequestURI, "/"):
-		refuse(w, http.StatusBadRequest, "absolute-form request targets are not supported; the upstream is fixed")
+		h.refuse(w, r, http.StatusBadRequest, "absolute-form request targets are not supported; the upstream is fixed")
 		return
 	case len(r.Header.Values("Origin")) > 0:
-		refuse(w, http.StatusForbidden, "requests from web pages (Origin header) are refused")
+		h.refuse(w, r, http.StatusForbidden, "requests from web pages (Origin header) are refused")
 		return
 	case !loopbackHost(r.Host):
-		refuse(w, http.StatusForbidden, "Host must be 127.0.0.1, localhost or [::1]")
+		h.refuse(w, r, http.StatusForbidden, "Host must be 127.0.0.1, localhost or [::1]")
+		return
+	case !validQuery(r.URL.RawQuery):
+		h.refuse(w, r, http.StatusBadRequest, "malformed query string")
 		return
 	case !h.localKeyOK(r):
-		refuse(w, http.StatusUnauthorized, "missing or wrong local key (see `acog proxy --show-key`)")
+		h.refuse(w, r, http.StatusUnauthorized, "missing or wrong local key (see `acog proxy --show-key`)")
 		return
 	case !safePath(r):
-		refuse(w, http.StatusBadRequest, "request path is not allowed")
+		h.refuse(w, r, http.StatusBadRequest, "request path is not allowed")
 		return
 	}
 
@@ -243,12 +268,7 @@ func (h *handler) rewrite(pr *httputil.ProxyRequest) {
 	out.URL.Host = h.upstream.Host
 	out.URL.Path = h.upstream.Path + pr.In.URL.Path
 	out.URL.RawPath = ""
-	q := pr.In.URL.Query()
-	q.Del("key")
-	out.URL.RawQuery = q.Encode()
-	if len(q) == 0 {
-		out.URL.RawQuery = ""
-	}
+	out.URL.RawQuery = withoutKeyParam(pr.In.URL.RawQuery)
 	out.Host = h.upstream.Host
 	for _, name := range credentialHeaders {
 		out.Header.Del(name)
@@ -308,4 +328,28 @@ func Server(h http.Handler) *http.Server {
 		IdleTimeout:                  2 * time.Minute,
 		MaxHeaderBytes:               64 << 10,
 	}
+}
+
+// validQuery accepts only queries Go parses without loss (no ';' separators,
+// no bad escapes), so what is checked is exactly what is forwarded.
+func validQuery(raw string) bool {
+	_, err := url.ParseQuery(raw)
+	return err == nil
+}
+
+// withoutKeyParam drops every key= parameter (a Gemini-style credential slot)
+// and keeps everything else byte for byte, in order.
+func withoutKeyParam(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	var kept []string
+	for _, part := range strings.Split(raw, "&") {
+		name, _, _ := strings.Cut(part, "=")
+		if n, err := url.QueryUnescape(name); err == nil && n == "key" {
+			continue
+		}
+		kept = append(kept, part)
+	}
+	return strings.Join(kept, "&")
 }

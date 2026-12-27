@@ -285,3 +285,30 @@ func TestCacheNeverServesAnotherGateway(t *testing.T) {
 		t.Fatal("an entry recorded for gateway A was served for gateway B")
 	}
 }
+
+// Red-team finding 5: exact boundaries of the 60 s pre-expiry and 30 s check.
+func TestTimingBoundaries(t *testing.T) {
+	f := newFixture(t)
+	m := f.manager(&staticSource{gw: f.gw})
+	ctx := context.Background()
+	t1, _ := m.Get(ctx) // lifetime 300 s
+	f.clk.Add(29*time.Second + 999*time.Millisecond)
+	_, _ = m.Get(ctx)
+	if statusCalls(f.gw) != 0 {
+		t.Fatal("checked before 30 s")
+	}
+	f.clk.Add(time.Millisecond) // exactly 30 s
+	_, _ = m.Get(ctx)
+	if statusCalls(f.gw) != 1 {
+		t.Fatalf("not checked at exactly 30 s (%d)", statusCalls(f.gw))
+	}
+	// expiry at 300 s: usable while now+60 s < expiry
+	f.clk.Add(239*time.Second - 30*time.Second - time.Millisecond) // 238.999 s: 61.001 s left
+	if got, _ := m.Get(ctx); got != t1 {
+		t.Fatal("replaced with more than 60 s left")
+	}
+	f.clk.Add(time.Second + time.Millisecond) // exactly 60 s left
+	if got, _ := m.Get(ctx); got == t1 {
+		t.Fatal("kept with exactly 60 s left")
+	}
+}

@@ -251,3 +251,85 @@ func TestRuleFromCodeLayout(t *testing.T) {
 		}
 	}
 }
+
+// Red-team finding 12: the server applied a rollover whose answer was lost,
+// then refuses the re-send. The helper must not delete the pending key (the
+// only key the server now accepts): it checks with an exchange and promotes.
+func TestResumedRolloverRefusedButServerHoldsPendingKey(t *testing.T) {
+	f := newFixture(t)
+	st := f.enroll(t)
+	r := f.regFetcher(f.dirs)
+	f.clk.Add(25 * time.Hour)
+	f.gw.DropNextRollover()
+	_ = r.Rollover(context.Background())
+	f.gw.Set(func(s *fakegw.Server) { s.RefuseRolloverResend = true })
+	f.gw.ExpireLineageGrace()
+	if _, err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("exchange after a refused re-send: %v", err)
+	}
+	st2, _ := LoadRegState(f.dirs, "p")
+	if st2.Kid != f.gw.LineageCurrentKid(st.LineageID) {
+		t.Fatal("the helper did not promote the key the server holds")
+	}
+	if _, err := os.Stat(filepath.Join(f.dirs.Config, "registered", "p", "pending.pem")); !os.IsNotExist(err) {
+		t.Fatal("pending key left behind")
+	}
+}
+
+// A rollover the server refuses for good discards the pending key and keeps
+// the current one working.
+func TestRefusedRolloverDiscardsPendingKeepsCurrent(t *testing.T) {
+	f := newFixture(t)
+	st := f.enroll(t)
+	r := f.regFetcher(f.dirs)
+	f.gw.Set(func(s *fakegw.Server) { s.RefuseRollovers = true })
+	if err := r.Rollover(context.Background()); !gwclient.IsCode(err, "invalid_grant") {
+		t.Fatalf("want the refusal, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.dirs.Config, "registered", "p", "pending.pem")); !os.IsNotExist(err) {
+		t.Fatal("refused pending key kept")
+	}
+	if _, err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("current key no longer works: %v", err)
+	}
+	if st2, _ := LoadRegState(f.dirs, "p"); st2.Kid != st.Kid {
+		t.Fatal("state changed after a refused rollover")
+	}
+}
+
+func TestEnrolChecksKidAndMinimumInterval(t *testing.T) {
+	f := newFixture(t)
+	f.gw.Set(func(s *fakegw.Server) { s.EnrollKid = "someone-elses-kid" })
+	if _, err := Enroll(context.Background(), f.dirs, "p", f.cl, f.gw.NewEnrollmentCode(regRule), f.clk.Now()); err == nil {
+		t.Fatal("enrolment answer for a different key accepted")
+	}
+	if _, err := os.Stat(filepath.Join(f.dirs.Config, "registered", "p", "state.json")); err == nil {
+		t.Fatal("state written for a mismatched enrolment")
+	}
+	f.gw.Set(func(s *fakegw.Server) { s.EnrollKid = ""; s.EnrollInterval = 60 })
+	st := f.enroll(t)
+	if st.RolloverInterval != 3600 {
+		t.Fatalf("interval %d, want the 1 h minimum", st.RolloverInterval)
+	}
+	r := f.regFetcher(f.dirs)
+	f.clk.Add(59 * time.Minute)
+	_, _ = r.Fetch(context.Background())
+	if s2, _ := LoadRegState(f.dirs, "p"); s2.Kid != st.Kid {
+		t.Fatal("rolled before the 1 h minimum")
+	}
+	f.clk.Add(2 * time.Minute)
+	_, _ = r.Fetch(context.Background())
+	if s2, _ := LoadRegState(f.dirs, "p"); s2.Kid == st.Kid {
+		t.Fatal("did not roll after the 1 h minimum")
+	}
+}
+
+func TestRegisteredKeyOnlySignsForItsGateway(t *testing.T) {
+	f := newFixture(t)
+	f.enroll(t)
+	other := gwclient.New("http://127.0.0.1:1", "t")
+	r := &RegisteredFetcher{Profile: "p", Dirs: f.dirs, Client: other, Now: f.clk.Now}
+	if _, err := r.Fetch(context.Background()); err == nil || !strings.Contains(err.Error(), "enrolled with") {
+		t.Fatalf("host key used for another gateway: %v", err)
+	}
+}

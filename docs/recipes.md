@@ -112,6 +112,14 @@ requests without the key, so other users and websites cannot use it. The key is
 stored in your keychain and stays the same across restarts, so the tool keeps
 working after a reboot.
 
+On a machine other people also log in to, anyone can open a loopback TCP port. The
+proxy refuses them without the local key, but if another user grabs port 18787 before
+your proxy starts, your tool would send them the key. `acog proxy` stops with a
+warning when the port is taken; if you see it, run `acog proxy --rotate-key`, update
+your tools, and pick another `--listen` port. Where your tool can use a Unix socket,
+`acog proxy --listen unix:$HOME/.acog-proxy.sock` avoids the problem: the socket is
+created readable by you only.
+
 To start it at login, run `acog proxy` from a launchd agent (macOS), a systemd user
 unit (Linux) or a scheduled task (Windows).
 

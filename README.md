@@ -83,6 +83,13 @@ cosign verify-blob-attestation acog_${v}_linux_amd64.tar.gz \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
+The provenance is generated and signed by this repository's own release job on
+Tessarac's runners (SLSA Build Level 2: signed, tied to the workflow run). It is not
+produced by an isolated provenance service, so it does not claim Build Level 3.
+
+The macOS binaries are not notarized; the Homebrew cask removes the quarantine flag
+from the binary it has just checked against the cask's SHA-256.
+
 ## Development
 
 ```bash
