@@ -377,6 +377,8 @@ type EnrollRequest struct {
 	Code      string   `json:"code"`
 	PublicJWK jose.JWK `json:"public_jwk"`
 	Proof     string   `json:"proof"`
+	// KeyStorage is where the host key lives, in the C7.1 vocabulary.
+	KeyStorage string `json:"acog_key_storage"`
 }
 
 // EnrollResponse is its answer.

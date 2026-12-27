@@ -35,14 +35,21 @@ type Store interface {
 	Get(item string) ([]byte, error)
 	Set(item string, value []byte) error
 	Delete(item string) error
-	// Kind is a stable machine name: macos-keychain, secret-service,
-	// windows-credential-manager, file.
+	// Kind is the storage kind reported to the gateway, in the contract's
+	// vocabulary (C7.1): keychain or file. (secure_enclave and tpm are the
+	// contract's other values; this helper does not use hardware keys.)
 	Kind() string
 	// Location is a human description of where items are kept.
 	Location() string
 }
 
 const service = "acog"
+
+// Storage kinds reported to the gateway (contract C7.1).
+const (
+	KindKeychain = "keychain"
+	KindFile     = "file"
+)
 
 // Keyring is the OS credential store.
 type Keyring struct{}
@@ -70,22 +77,15 @@ func (Keyring) Delete(item string) error {
 	return err
 }
 
-func (Keyring) Kind() string {
-	switch runtime.GOOS {
-	case "darwin":
-		return "macos-keychain"
-	case "windows":
-		return "windows-credential-manager"
-	default:
-		return "secret-service"
-	}
-}
+func (Keyring) Kind() string { return KindKeychain }
+
+func (k Keyring) os() string { return runtime.GOOS }
 
 func (k Keyring) Location() string {
-	switch k.Kind() {
-	case "macos-keychain":
+	switch k.os() {
+	case "darwin":
 		return "macOS login keychain (software key)"
-	case "windows-credential-manager":
+	case "windows":
 		return "Windows Credential Manager (software key)"
 	default:
 		return "Secret Service keyring via D-Bus (software key)"
@@ -140,7 +140,7 @@ func (f Files) Delete(item string) error {
 	return err
 }
 
-func (Files) Kind() string { return "file" }
+func (Files) Kind() string { return KindFile }
 
 func (f Files) Location() string {
 	return "owner-only files in " + f.Dir + " (software key; no OS keychain was reachable)"

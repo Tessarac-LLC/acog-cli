@@ -131,7 +131,7 @@ func Enroll(ctx context.Context, d config.Dirs, profile string, c *gwclient.Clie
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.Enroll(ctx, gwclient.EnrollRequest{Code: code, PublicJWK: pub, Proof: proof})
+	resp, err := c.Enroll(ctx, gwclient.EnrollRequest{Code: code, PublicJWK: pub, Proof: proof, KeyStorage: "file"})
 	if err != nil {
 		if gwclient.IsCode(err, "invalid_grant") {
 			return nil, fmt.Errorf("%w: the code is unknown, used, expired or cancelled; ask an admin for a new one", err)

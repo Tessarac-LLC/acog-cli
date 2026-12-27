@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
+	"github.com/Tessarac-LLC/acog-cli/internal/fakegw"
 	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
 	"github.com/Tessarac-LLC/acog-cli/internal/jose"
 )
@@ -32,6 +33,9 @@ func (f *fixture) regFetcher(d config.Dirs) *RegisteredFetcher {
 func TestEnrollAndExchange(t *testing.T) {
 	f := newFixture(t)
 	st := f.enroll(t)
+	if got := fakegw.Get(f.gw, func(s *fakegw.Server) string { return s.EnrollKeyStorage }); got != "file" {
+		t.Fatalf("enrol acog_key_storage %q", got)
+	}
 	if st.RuleID != regRule || st.LineageID == "" || st.Audience != f.gw.Audience {
 		t.Fatalf("state %+v", st)
 	}

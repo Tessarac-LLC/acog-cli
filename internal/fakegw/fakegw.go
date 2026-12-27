@@ -74,6 +74,9 @@ type Server struct {
 	AlwaysRevoked bool
 
 	dropRollover bool
+
+	// KeyStorage records acog_key_storage from the last redemption and enrolment.
+	RedeemKeyStorage, EnrollKeyStorage string
 }
 
 // UpstreamReq is one request the fake data plane received.
@@ -566,6 +569,7 @@ func (s *Server) redeem(w http.ResponseWriter, r *http.Request, f url.Values) {
 		return
 	}
 	c.used = true
+	s.RedeemKeyStorage = f.Get("acog_key_storage")
 	g := &grant{id: "ogr_" + jose.RandomID(6), jkt: jkt}
 	s.grants[g.id] = g
 	rt := s.newRefresh(g)
@@ -647,9 +651,10 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Code      string   `json:"code"`
-		PublicJWK jose.JWK `json:"public_jwk"`
-		Proof     string   `json:"proof"`
+		Code       string   `json:"code"`
+		PublicJWK  jose.JWK `json:"public_jwk"`
+		Proof      string   `json:"proof"`
+		KeyStorage string   `json:"acog_key_storage"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&in); err != nil {
 		oauthErr(w, 400, "invalid_request", "")
@@ -676,6 +681,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ec.used = true
+	s.EnrollKeyStorage = in.KeyStorage
 	l := &lineage{id: "lin_" + jose.RandomID(6), current: in.PublicJWK, previous: map[string]time.Time{}, children: map[string]string{},
 		keys: map[string]jose.JWK{in.PublicJWK.Thumbprint(): in.PublicJWK}}
 	s.lineages[l.id] = l

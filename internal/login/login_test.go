@@ -72,6 +72,9 @@ func TestLoginStoresKeyAndRefreshAndRefreshRotates(t *testing.T) {
 	if _, err := tokens.LoadDeviceKey(e.store, "p"); err != nil {
 		t.Fatalf("device key not stored: %v", err)
 	}
+	if got := fakegw.Get(e.gw, func(s *fakegw.Server) string { return s.RedeemKeyStorage }); got != "file" {
+		t.Fatalf("acog_key_storage %q, want the C7.1 value \"file\"", got)
+	}
 	f := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
 	if _, err := f.Fetch(context.Background()); err != nil {
 		t.Fatal(err)

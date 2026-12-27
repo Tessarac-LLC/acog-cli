@@ -58,3 +58,9 @@ func TestOpenModes(t *testing.T) {
 		t.Fatal("unknown mode accepted")
 	}
 }
+
+func TestKindsUseContractVocabulary(t *testing.T) {
+	if (Keyring{}).Kind() != "keychain" || (Files{}).Kind() != "file" {
+		t.Fatal("storage kinds must be the C7.1 values keychain / file")
+	}
+}
