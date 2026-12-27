@@ -14,7 +14,7 @@ func TestPublishedNames(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return string(b)
+		return strings.ReplaceAll(string(b), "\r\n", "\n") // Windows checkouts use CRLF
 	}
 	gr, rel, readme := read("../../.goreleaser.yaml"), read("../../.github/workflows/release.yml"), read("../../README.md")
 	for _, want := range []string{"owner: Tessarac-LLC\n      name: homebrew-tap", "name: acog\n"} {
