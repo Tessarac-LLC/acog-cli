@@ -190,8 +190,8 @@ func (r *RegisteredFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse,
 	if err != nil {
 		return nil, err
 	}
-	if st.Gateway != r.Client.Base {
-		return nil, fmt.Errorf("this host is enrolled with %s, not %s; use that gateway, or another --profile enrolled here", st.Gateway, r.Client.Base)
+	if err := r.checkGateway(st); err != nil {
+		return nil, err
 	}
 	if err := r.maybeRollover(ctx, st, false); err != nil {
 		r.log("key rollover did not complete (" + err.Error() + "); using the current key")
@@ -209,6 +209,16 @@ func (r *RegisteredFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse,
 		return nil, fmt.Errorf("%w: the host key was refused; if an admin quarantined this lineage (for example after a VM clone), re-enrol with a new code", err)
 	}
 	return t, err
+}
+
+// checkGateway refuses to sign anything with the host key for a gateway other
+// than the one the host enrolled with. Every path that signs with the host key
+// (exchange, rollover) goes through it.
+func (r *RegisteredFetcher) checkGateway(st *RegState) error {
+	if st.Gateway != r.Client.Base {
+		return fmt.Errorf("this host is enrolled with %s, not %s; use that gateway, or another --profile enrolled here", st.Gateway, r.Client.Base)
+	}
+	return nil
 }
 
 // exchange signs a 5-minute exchange assertion with k. The kid comes from the
@@ -241,6 +251,9 @@ func (r *RegisteredFetcher) Rollover(ctx context.Context) error {
 // only after the server acknowledges. A pending key left by an interrupted run
 // is re-sent first; the server treats the same pending key as idempotent.
 func (r *RegisteredFetcher) maybeRollover(ctx context.Context, st *RegState, force bool) error {
+	if err := r.checkGateway(st); err != nil {
+		return err
+	}
 	dir := regDir(r.Dirs, r.Profile)
 	pendingPath := filepath.Join(dir, "pending.pem")
 	pending, err := readKey(pendingPath)

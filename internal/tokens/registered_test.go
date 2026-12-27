@@ -2,10 +2,13 @@ package tokens
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -327,9 +330,20 @@ func TestEnrolChecksKidAndMinimumInterval(t *testing.T) {
 func TestRegisteredKeyOnlySignsForItsGateway(t *testing.T) {
 	f := newFixture(t)
 	f.enroll(t)
-	other := gwclient.New("http://127.0.0.1:1", "t")
-	r := &RegisteredFetcher{Profile: "p", Dirs: f.dirs, Client: other, Now: f.clk.Now}
+	var hits atomic.Int32
+	spy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); w.WriteHeader(503) }))
+	defer spy.Close()
+	r := &RegisteredFetcher{Profile: "p", Dirs: f.dirs, Client: gwclient.New(spy.URL, "t"), Now: f.clk.Now}
 	if _, err := r.Fetch(context.Background()); err == nil || !strings.Contains(err.Error(), "enrolled with") {
-		t.Fatalf("host key used for another gateway: %v", err)
+		t.Fatalf("exchange: host key used for another gateway: %v", err)
+	}
+	if err := r.Rollover(context.Background()); err == nil || !strings.Contains(err.Error(), "enrolled with") {
+		t.Fatalf("rollover: host key used for another gateway: %v", err)
+	}
+	if n := hits.Load(); n != 0 {
+		t.Fatalf("the other gateway received %d requests", n)
+	}
+	if _, err := os.Stat(filepath.Join(f.dirs.Config, "registered", "p", "pending.pem")); err == nil {
+		t.Fatal("a pending key was generated for the wrong gateway")
 	}
 }
