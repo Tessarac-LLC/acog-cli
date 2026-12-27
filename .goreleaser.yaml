@@ -145,10 +145,16 @@ homebrew_casks:
       post:
         # The binary is not notarized (no Apple Developer ID in this pipeline).
         # Homebrew has already checked its SHA-256 against this cask; clear the
-        # quarantine flag on that file only so Gatekeeper lets it run.
+        # quarantine flag on that file only so Gatekeeper lets it run. Homebrew 7
+        # loads only install-step DSL calls here (run, not system_command), with
+        # paths relative to the staged directory.
         install_steps: |
-          if OS.mac?
-            system_command "/usr/bin/xattr", args: ["-d", "com.apple.quarantine", "#{staged_path}/acog"], must_succeed: false
+          on_macos do
+            run "/usr/bin/xattr",
+                args:           ["-d", "com.apple.quarantine", "acog"],
+                chdir:          ".",
+                writable_paths: ["acog"],
+                must_succeed:   false
           end
 
 winget:
