@@ -195,7 +195,7 @@ jobs:
           # "no tags". Any other failure stops the release.
           if ! tags="$(crane ls "$IMAGE" 2>"$RUNNER_TEMP/ls.err")"; then
             cat "$RUNNER_TEMP/ls.err" >&2
-            if tail -n 1 "$RUNNER_TEMP/ls.err" | grep -q 'NAME_UNKNOWN'; then
+            if grep -q 'NAME_UNKNOWN' <<<"$(tail -n 1 "$RUNNER_TEMP/ls.err")"; then
               tags=""
             else
               echo "::error::cannot list $IMAGE tags"; exit 1
