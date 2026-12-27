@@ -83,6 +83,25 @@ checksum:
 changelog:
   disable: true
 
+# macOS binaries are signed with the Developer ID Application certificate and
+# notarized by Apple (GoReleaser runs this right after the build, so the
+# archives, checksums, cosign signatures and provenance all cover the notarized
+# binary). The release workflow refuses a full release without these secrets;
+# pre-releases notarize when the secrets are present.
+notarize:
+  macos:
+    - ids: [acog]
+      enabled: '{{ isEnvSet "MACOS_SIGN_P12" }}'
+      sign:
+        certificate: "{{ .Env.MACOS_SIGN_P12 }}"
+        password: "{{ .Env.MACOS_SIGN_PASSWORD }}"
+      notarize:
+        issuer_id: "{{ .Env.MACOS_NOTARY_ISSUER_ID }}"
+        key_id: "{{ .Env.MACOS_NOTARY_KEY_ID }}"
+        key: "{{ .Env.MACOS_NOTARY_KEY }}"
+        wait: true
+        timeout: 20m
+
 signs:
   - id: sig-archive
     artifacts: archive
@@ -141,21 +160,6 @@ homebrew_casks:
     commit_msg_template: "acog {{ .Tag }}"
     # Pre-releases (vX.Y.Z-rc.N) are for dev testing and never reach the tap.
     skip_upload: auto
-    hooks:
-      post:
-        # The binary is not notarized (no Apple Developer ID in this pipeline).
-        # Homebrew has already checked its SHA-256 against this cask; clear the
-        # quarantine flag on that file only so Gatekeeper lets it run. Homebrew 7
-        # loads only install-step DSL calls here (run, not system_command), with
-        # paths relative to the staged directory.
-        install_steps: |
-          on_macos do
-            run "/usr/bin/xattr",
-                args:           ["-d", "com.apple.quarantine", "acog"],
-                chdir:          ".",
-                writable_paths: ["acog"],
-                must_succeed:   false
-          end
 
 winget:
   - name: acog

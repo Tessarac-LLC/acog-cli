@@ -23,6 +23,9 @@ macOS (Homebrew):
 brew install --cask tessarac-llc/tap/acog
 ```
 
+The macOS binary is signed with Tessarac's Developer ID and notarized by Apple, so
+Gatekeeper checks it like any other download.
+
 Debian and Ubuntu, Fedora and RHEL: download the `.deb` or `.rpm` for your
 architecture from the [latest release](https://github.com/Tessarac-LLC/acog-cli/releases/latest)
 and install it with `sudo apt install ./acog_*.deb` or `sudo dnf install ./acog_*.rpm`.

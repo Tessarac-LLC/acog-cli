@@ -122,15 +122,41 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: homebrew-tap
           permission-contents: write
+      # macOS: Developer ID signing and Apple notarization (.goreleaser.yaml
+      # `notarize`). A release without them would ship a binary Gatekeeper
+      # blocks, so a full release refuses to start; a pre-release notarizes only
+      # when the secrets are present.
+      - name: macOS signing and notarization secrets are set (releases)
+        if: needs.verify.outputs.prerelease == 'false'
+        env:
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+        run: |
+          for v in MACOS_SIGN_P12 MACOS_SIGN_PASSWORD MACOS_NOTARY_ISSUER_ID MACOS_NOTARY_KEY_ID MACOS_NOTARY_KEY; do
+            [ -n "$(printenv "$v")" ] || { echo "::error::secret $v is not set in the release environment"; exit 1; }
+          done
       - name: goreleaser release
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
+          MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
+          MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
           # Pre-releases never push the cask (skip_upload: auto); the template still needs a value.
           TAP_GITHUB_TOKEN: ${{ steps.tap.outputs.token || 'unused-for-prereleases' }}
           STARTED_ON: ${{ needs.verify.outputs.started }}
           # Release exactly the pushed tag, even if an rc tag shares the commit.
           GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
-        run: goreleaser release --clean
+        run: |
+          # Unset (not empty) when absent, so `isEnvSet` in .goreleaser.yaml skips notarizing.
+          if [ -z "${MACOS_SIGN_P12:-}" ]; then
+            unset MACOS_SIGN_P12 MACOS_SIGN_PASSWORD MACOS_NOTARY_ISSUER_ID MACOS_NOTARY_KEY_ID MACOS_NOTARY_KEY
+          fi
+          goreleaser release --clean
 
   image:
     name: release / image
