@@ -300,7 +300,7 @@ func (c *Client) RedeemCode(ctx context.Context, d *DPoP, code, redirectURI, ver
 		"resource":      {resource},
 	}
 	if keyStorage != "" {
-		form.Set("acog_key_storage", keyStorage)
+		form.Set("key_storage", keyStorage)
 	}
 	resp, body, err := c.postDPoP(ctx, d, "/v1/oauth/token", form)
 	if err != nil {
@@ -399,7 +399,7 @@ type EnrollRequest struct {
 	PublicJWK jose.JWK `json:"public_jwk"`
 	Proof     string   `json:"proof"`
 	// KeyStorage is where the host key lives, in the C7.1 vocabulary.
-	KeyStorage string `json:"acog_key_storage"`
+	KeyStorage string `json:"key_storage"`
 }
 
 // EnrollResponse is its answer.

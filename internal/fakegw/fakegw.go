@@ -86,7 +86,7 @@ type Server struct {
 
 	dropRollover bool
 
-	// KeyStorage records acog_key_storage from the last redemption and enrolment.
+	// KeyStorage records key_storage from the last redemption and enrolment.
 	RedeemKeyStorage, EnrollKeyStorage string
 }
 
@@ -580,7 +580,7 @@ func (s *Server) redeem(w http.ResponseWriter, r *http.Request, f url.Values) {
 		return
 	}
 	c.used = true
-	s.RedeemKeyStorage = f.Get("acog_key_storage")
+	s.RedeemKeyStorage = f.Get("key_storage")
 	g := &grant{id: "ogr_" + jose.RandomID(6), jkt: jkt}
 	s.grants[g.id] = g
 	rt := s.newRefresh(g)
@@ -669,7 +669,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 		Code       string   `json:"code"`
 		PublicJWK  jose.JWK `json:"public_jwk"`
 		Proof      string   `json:"proof"`
-		KeyStorage string   `json:"acog_key_storage"`
+		KeyStorage string   `json:"key_storage"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&in); err != nil {
 		oauthErr(w, 400, "invalid_request", "")
