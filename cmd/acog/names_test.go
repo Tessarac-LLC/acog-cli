@@ -128,3 +128,25 @@ func TestMacOSReleasesAreNotarized(t *testing.T) {
 		t.Error("a guard that allows some of the secrets was not caught")
 	}
 }
+
+// The image and the Homebrew formula stamp the commit date the way the
+// release binaries do (GoReleaser's {{ .CommitDate }}: UTC, RFC 3339, Z), so
+// `acog --version` prints the same line everywhere. %cI would use the
+// committer's own offset.
+func TestBuildDatesMatchTheReleaseBinaries(t *testing.T) {
+	const utc = "TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd"
+	for _, p := range []string{"../../.github/workflows/release.yml", "../../.github/workflows/ci.yml"} {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(b)
+		if strings.Contains(s, "%cI") || strings.Contains(s, "%aI") {
+			t.Errorf("%s stamps a date with the committer's offset; use %q", p, utc)
+		}
+	}
+	rel, _ := os.ReadFile("../../.github/workflows/release.yml")
+	if n := strings.Count(string(rel), utc); n != 2 {
+		t.Errorf("release.yml: want the UTC date for the formula and the image, found %d", n)
+	}
+}
