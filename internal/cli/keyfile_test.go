@@ -10,7 +10,7 @@ import (
 )
 
 func TestKeyFilePolicy(t *testing.T) {
-	const me, other, myGID, fsGroup, otherGID = 1000, 2000, 1000, 3000, 4000
+	const me, other, myGID, fsGroup, otherGID = 1000, 2000, 20, 3000, 4000
 	groups := []uint32{myGID, fsGroup}
 	cases := []struct {
 		name     string
@@ -20,15 +20,18 @@ func TestKeyFilePolicy(t *testing.T) {
 	}{
 		{"0600 own", 0o600, me, myGID, true},
 		{"0400 own", 0o400, me, myGID, true},
-		{"0440 fsGroup Secret (root-owned)", 0o440, 0, fsGroup, true},
-		{"0640 fsGroup", 0o640, 0, fsGroup, true},
+		{"0440 fsGroup Secret (root:fsGroup)", 0o440, 0, fsGroup, true},
+		{"0400 root:fsGroup", 0o400, 0, fsGroup, true},
+		{"0640 own, group-readable (macOS staff)", 0o640, me, myGID, false},
 		{"0644 world-readable", 0o644, me, myGID, false},
 		{"0604 world-readable", 0o604, me, myGID, false},
 		{"0601 world bit", 0o601, me, myGID, false},
-		{"0660 group-writable", 0o660, me, myGID, false},
-		{"0620 group-writable", 0o620, 0, fsGroup, false},
+		{"0660 own group-writable", 0o660, me, myGID, false},
+		{"0460 root:fsGroup group-writable", 0o460, 0, fsGroup, false},
 		{"0600 another user's file", 0o600, other, otherGID, false},
-		{"0440 another user's group", 0o440, other, otherGID, false},
+		{"0640 another user's file in our group", 0o640, other, fsGroup, false},
+		{"0440 root file, group not ours", 0o440, 0, otherGID, false},
+		{"0440 root file, group root (not ours)", 0o440, 0, 0, false},
 	}
 	for _, c := range cases {
 		err := keyFilePolicy("/k", c.mode, c.uid, c.gid, me, groups)
@@ -63,7 +66,7 @@ func TestLocalKeyFileModesOnDisk(t *testing.T) {
 		return h.run(t, "", "proxy", "--local-key-file", p, "--show-key")
 	}
 
-	for name, mode := range map[string]os.FileMode{"world": 0o644, "groupw": 0o660} {
+	for name, mode := range map[string]os.FileMode{"world": 0o644, "groupw": 0o660, "groupr": 0o640} {
 		code, _, errOut := show(write(name, mode))
 		if code == 0 || !strings.Contains(errOut, "has mode") {
 			t.Errorf("%04o accepted: %d %s", mode, code, errOut)
@@ -72,14 +75,14 @@ func TestLocalKeyFileModesOnDisk(t *testing.T) {
 	if code, out, e := show(write("own", 0o600)); code != 0 || strings.TrimSpace(out) != key {
 		t.Fatalf("0600 refused: %d %s", code, e)
 	}
-	// A Secret mount: ..data/<key> is the file, <key> a symlink to it, mode 0440.
-	target := write("secret-data", 0o440)
+	// A symlinked key (the shape of a Secret mount); an own file must be 0400/0600.
+	target := write("secret-data", 0o400)
 	link := filepath.Join(dir, "local-key")
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
 	if code, out, e := show(link); code != 0 || strings.TrimSpace(out) != key {
-		t.Fatalf("0440 behind a symlink refused: %d %s", code, e)
+		t.Fatalf("0400 behind a symlink refused: %d %s", code, e)
 	}
 	if code, _, e := show(dir); code == 0 || !strings.Contains(e, "not a regular file") {
 		t.Fatalf("a directory accepted: %s", e)
@@ -109,5 +112,27 @@ func TestLocalKeyFileRefusesFIFO(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("reading a FIFO key path blocked")
+	}
+}
+
+func TestProcessGroupsIncludeSupplementary(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no groups")
+	}
+	got := processGroups()
+	gs, err := os.Getgroups()
+	if err != nil {
+		t.Skip(err)
+	}
+	for _, g := range gs {
+		found := false
+		for _, h := range got {
+			if h == uint32(g) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("supplementary group %d missing from %v (fsGroup is a supplementary group)", g, got)
+		}
 	}
 }

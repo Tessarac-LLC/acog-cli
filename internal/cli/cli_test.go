@@ -476,3 +476,22 @@ func TestEnrolRefusesFallbackOnlySignin(t *testing.T) {
 		t.Fatalf("enrolled over a fallback-only sign-in: %d %s", code, errOut)
 	}
 }
+
+// Round-5 finding 7 (M5, M6): enrolment refuses when it cannot tell whether
+// the profile holds a sign-in.
+func TestEnrolFailsClosedOnStoreErrors(t *testing.T) {
+	h := newHarness(t)
+	h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default")
+	t.Setenv("ACOG_SECRET_STORE", "bogus") // the store cannot be opened
+	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-")
+	if code == 0 || !strings.Contains(errOut, "cannot check whether profile") {
+		t.Fatalf("enrolled with no readable store: %d %s", code, errOut)
+	}
+	t.Setenv("ACOG_SECRET_STORE", "file")
+	// the refresh-token item exists but cannot be read
+	_ = os.MkdirAll(filepath.Join(h.dirs.Config, "secrets", "default.refresh-token"), 0o700)
+	code, _, errOut = h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-")
+	if code == 0 || !strings.Contains(errOut, "cannot check whether profile") {
+		t.Fatalf("enrolled with an unreadable sign-in item: %d %s", code, errOut)
+	}
+}

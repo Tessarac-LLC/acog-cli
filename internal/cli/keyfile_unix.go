@@ -32,14 +32,20 @@ func readLocalKeyFile(path string) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("cannot read the owner of " + path)
 	}
+	if err := keyFilePolicy(path, fi.Mode(), uint32(st.Uid), uint32(st.Gid), uint32(os.Getuid()), processGroups()); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(io.LimitReader(f, 4096))
+}
+
+// processGroups is the process's gid and supplementary groups (fsGroup is a
+// supplementary group in a Kubernetes pod).
+func processGroups() []uint32 {
 	groups := []uint32{uint32(os.Getgid())}
 	if gs, err := os.Getgroups(); err == nil {
 		for _, g := range gs {
 			groups = append(groups, uint32(g))
 		}
 	}
-	if err := keyFilePolicy(path, fi.Mode(), uint32(st.Uid), uint32(st.Gid), uint32(os.Getuid()), groups); err != nil {
-		return nil, err
-	}
-	return io.ReadAll(io.LimitReader(f, 4096))
+	return groups
 }

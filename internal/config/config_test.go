@@ -49,7 +49,7 @@ func TestResolveEnvOverridesAndDefaults(t *testing.T) {
 	if p.GatewayURL != DefaultGatewayURL {
 		t.Fatal("default gateway")
 	}
-	for _, bad := range []string{"../x", "a/b", ".hidden"} {
+	for _, bad := range []string{"../x", "a/b", ".hidden", "Dev"} {
 		if _, _, err := Resolve(f, bad, Overrides{}); err == nil {
 			t.Fatalf("profile %q accepted", bad)
 		}

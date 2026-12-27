@@ -406,7 +406,7 @@ gateway with a fresh ACOG token, retrying once if that token was revoked.
 	}
 	c.Flags().StringVar(&source, "source", "", sourceHelp)
 	c.Flags().StringVar(&listen, "listen", "127.0.0.1:18787", "loopback address, or unix:<path> for a 0600 Unix socket")
-	c.Flags().StringVar(&keyFile, "local-key-file", "", "read the local key from this 0600 file (sidecars) instead of the keychain")
+	c.Flags().StringVar(&keyFile, "local-key-file", "", "read the local key from this file (sidecars): yours with mode 0600/0400, or a root-owned Secret mounted with your fsGroup, mode 0440")
 	c.Flags().BoolVar(&showKey, "show-key", false, "print the local key to configure in the client, then exit")
 	c.Flags().BoolVar(&rotateKey, "rotate-key", false, "replace the local key (after it may have been exposed), print the new one, then exit")
 	return c

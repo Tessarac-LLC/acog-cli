@@ -42,7 +42,9 @@ type File struct {
 	Profiles       map[string]Profile `json:"profiles"`
 }
 
-var profileName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
+// Profile names are lower case: on case-insensitive file systems (macOS,
+// Windows) "Dev" and "dev" would share their on-disk state.
+var profileName = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 
 // ValidProfileName reports whether a name is safe to use in file names and
 // keychain item names.
@@ -135,7 +137,7 @@ func Resolve(f *File, name string, o Overrides) (string, Profile, error) {
 		name = "default"
 	}
 	if !ValidProfileName(name) {
-		return "", Profile{}, fmt.Errorf("invalid profile name %q", name)
+		return "", Profile{}, fmt.Errorf("invalid profile name %q (lower-case letters, digits, '.', '_' and '-')", name)
 	}
 	p := f.Profiles[name]
 	pick := func(flag, env, profile, fallbackEnv string) string {

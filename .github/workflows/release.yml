@@ -141,6 +141,7 @@ jobs:
     concurrency:
       group: release-image
       cancel-in-progress: false
+      queue: max # queued publishes wait their turn instead of being cancelled
     permissions:
       contents: read
       packages: write # stage the image in ghcr.io before it is scanned
@@ -179,10 +180,33 @@ jobs:
           echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
           echo "$GH_TOKEN" | crane auth login ghcr.io -u "$ACTOR" --password-stdin
           echo "$HUB_PASSWORD" | crane auth login index.docker.io -u "$HUB_USER" --password-stdin
+      # A re-run after a partial publish: if this version is already published
+      # and signed by this workflow for this tag, do not rebuild (the build is
+      # not byte-reproducible, so a new digest could never take the version
+      # tag); go straight to the `latest` step.
+      - name: is this version already published?
+        id: state
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          tags="$(crane ls "$IMAGE")" || { echo "::error::cannot list $IMAGE tags"; exit 1; }
+          if grep -qxF "$VERSION" <<<"$tags"; then
+            digest="$(crane digest "$IMAGE:$VERSION" 2>/dev/null)" || { echo "::error::cannot read $IMAGE:$VERSION"; exit 1; }
+            cosign verify "$IMAGE@$digest" \
+              --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null ||
+              { echo "::error::$IMAGE:$VERSION exists but is not signed by this release; version tags are immutable"; exit 1; }
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
       # Nothing reaches docker.io until this exact image has passed the scan:
       # build to a staging repository, scan both platforms by digest, then copy
       # the scanned digest (crane copies manifests and blobs byte for byte).
       - name: build and stage
+        if: steps.state.outputs.published == 'false'
         id: build
         env:
           VERSION: ${{ needs.verify.outputs.version }}
@@ -197,6 +221,7 @@ jobs:
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "staged=$STAGING@$digest" >> "$GITHUB_OUTPUT"
       - name: scan (fixable MEDIUM and above fail)
+        if: steps.state.outputs.published == 'false'
         env:
           STAGED: ${{ steps.build.outputs.staged }}
           TRIVY_USERNAME: ${{ github.actor }}
@@ -211,19 +236,14 @@ jobs:
       # reachable by a version name. Every registry lookup fails closed: only
       # a definite "not found" counts as absent.
       - name: publish by digest, sign and attest
+        if: steps.state.outputs.published == 'false'
         env:
           STAGED: ${{ steps.build.outputs.staged }}
           DIGEST: ${{ steps.build.outputs.digest }}
-          VERSION: ${{ needs.verify.outputs.version }}
           STARTED_ON: ${{ needs.verify.outputs.started }}
         run: |
           set -euo pipefail
           sha8="${GITHUB_SHA:0:8}"
-          if out="$(crane digest "$IMAGE:$VERSION" 2>&1)"; then
-            [ "$out" = "$DIGEST" ] || { echo "::error::$IMAGE:$VERSION already exists with $out (version tags are immutable)"; exit 1; }
-          elif ! grep -qE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|404' <<<"$out"; then
-            echo "::error::cannot check $IMAGE:$VERSION: $out"; exit 1
-          fi
           crane copy "$STAGED" "$IMAGE:$sha8"
           [ "$(crane digest "$IMAGE:$sha8")" = "$DIGEST" ] || { echo "::error::published digest differs from the scanned one"; exit 1; }
           cosign sign --yes "$IMAGE@$DIGEST"
@@ -234,7 +254,7 @@ jobs:
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
       - name: version and latest tags
         env:
-          DIGEST: ${{ steps.build.outputs.digest }}
+          DIGEST: ${{ steps.build.outputs.digest || steps.state.outputs.digest }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
