@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"syscall"
 )
 
@@ -32,10 +33,10 @@ func readLocalKeyFile(path string) ([]byte, error) {
 	if !ok {
 		return nil, errors.New("cannot read the owner of " + path)
 	}
-	if err := keyFilePolicy(path, fi.Mode(), uint32(st.Uid), uint32(st.Gid), uint32(os.Getuid()), processGroups()); err != nil {
+	if err := keyFilePolicy(path, fi.Mode(), uint32(st.Uid), uint32(st.Gid), uint32(os.Getuid()), processGroups(), runtime.GOOS == "linux"); err != nil {
 		return nil, err
 	}
-	return io.ReadAll(io.LimitReader(f, 4096))
+	return io.ReadAll(io.LimitReader(f, maxKeyFile+1))
 }
 
 // processGroups is the process's gid and supplementary groups (fsGroup is a

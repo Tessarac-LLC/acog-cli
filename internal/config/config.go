@@ -46,9 +46,43 @@ type File struct {
 // Windows) "Dev" and "dev" would share their on-disk state.
 var profileName = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,63}$`)
 
+// windowsReserved are device names Windows treats specially as a file or
+// directory name, with or without an extension.
+var windowsReserved = map[string]bool{"con": true, "prn": true, "aux": true, "nul": true,
+	"com1": true, "com2": true, "com3": true, "com4": true, "com5": true, "com6": true, "com7": true, "com8": true, "com9": true,
+	"lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true, "lpt5": true, "lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true}
+
 // ValidProfileName reports whether a name is safe to use in file names and
-// keychain item names.
-func ValidProfileName(n string) bool { return profileName.MatchString(n) }
+// keychain item names on every platform.
+func ValidProfileName(n string) bool {
+	if !profileName.MatchString(n) || strings.HasSuffix(n, ".") {
+		return false
+	}
+	base, _, _ := strings.Cut(n, ".")
+	return !windowsReserved[base]
+}
+
+// ProfileNameRule describes valid names for error messages.
+const ProfileNameRule = "lower-case letters, digits, '.', '_' and '-'; not ending in '.'; not a Windows device name such as nul or con"
+
+// ProfileName picks the profile name: the flag, then ACOG_PROFILE, then the
+// configured default, then "default". It says where an invalid name came from.
+func ProfileName(f *File, flag string) (string, error) {
+	name, from := flag, "--profile"
+	if name == "" {
+		name, from = os.Getenv("ACOG_PROFILE"), "ACOG_PROFILE"
+	}
+	if name == "" {
+		name, from = f.DefaultProfile, "default_profile in config.json"
+	}
+	if name == "" {
+		name = "default"
+	}
+	if !ValidProfileName(name) {
+		return "", fmt.Errorf("invalid profile name %q (from %s): use %s", name, from, ProfileNameRule)
+	}
+	return name, nil
+}
 
 // Dirs are the directories the helper uses. Tests point them at a temp dir.
 type Dirs struct {
@@ -126,18 +160,10 @@ type Overrides struct {
 // ANTHROPIC_BASE_URL is used only when it is not Anthropic's own API (a token
 // or platform assertion must never be sent there), and a trailing /anthropic
 // (the gateway's native passthrough prefix) is removed.
-func Resolve(f *File, name string, o Overrides) (string, Profile, error) {
-	if name == "" {
-		name = os.Getenv("ACOG_PROFILE")
-	}
-	if name == "" {
-		name = f.DefaultProfile
-	}
-	if name == "" {
-		name = "default"
-	}
-	if !ValidProfileName(name) {
-		return "", Profile{}, fmt.Errorf("invalid profile name %q (lower-case letters, digits, '.', '_' and '-')", name)
+func Resolve(f *File, flagName string, o Overrides) (string, Profile, error) {
+	name, err := ProfileName(f, flagName)
+	if err != nil {
+		return "", Profile{}, err
 	}
 	p := f.Profiles[name]
 	pick := func(flag, env, profile, fallbackEnv string) string {

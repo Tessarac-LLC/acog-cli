@@ -513,3 +513,29 @@ func TestProxyCheck(t *testing.T) {
 		t.Fatal("closed address reported up")
 	}
 }
+
+// Round-6 finding 9: configure writes the profile every other command reads.
+func TestConfigureHonoursACOGProfile(t *testing.T) {
+	h := newHarness(t)
+	t.Setenv("ACOG_PROFILE", "ci")
+	if code, _, e := h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--org", "org_ci"); code != 0 {
+		t.Fatal(e)
+	}
+	_, out, _ := h.run(t, "", "status")
+	if !strings.Contains(out, "profile:        ci") || !strings.Contains(out, "org_ci") {
+		t.Fatalf("configure and status disagree on the profile: %s", out)
+	}
+}
+
+// Round-6 finding 6 (E3): a sign-in held only in the store (no fallback file)
+// still blocks enrolment.
+func TestEnrolRefusesStoreOnlySignin(t *testing.T) {
+	h := newHarness(t)
+	h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default")
+	_ = os.MkdirAll(filepath.Join(h.dirs.Config, "secrets"), 0o700)
+	_ = os.WriteFile(filepath.Join(h.dirs.Config, "secrets", "default.refresh-token"), []byte("acog_grt_x"), 0o600)
+	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-")
+	if code == 0 || !strings.Contains(errOut, "holds a sign-in") {
+		t.Fatalf("enrolled over a store-only sign-in: %d %s", code, errOut)
+	}
+}

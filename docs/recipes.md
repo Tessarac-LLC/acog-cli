@@ -159,9 +159,12 @@ job:
 
 Project a service-account token with the ACOG audience and run the proxy beside the
 app. Put the local key in a Secret and mount it with `defaultMode: 0440` and the
-pod's `fsGroup`: the proxy accepts a key file that others cannot read and the group
-cannot write, owned by its user or by one of its groups, as Kubernetes mounts it
-(a symlink to the file). It refuses a world-readable or group-writable file.
+pod's `fsGroup`. On Linux the proxy accepts a key file that root owns, whose group is
+one of the proxy's groups, that the group cannot write and that others cannot read,
+which is how Kubernetes mounts a Secret with `fsGroup` (through a symlink). Every
+container in the pod that runs with that group can read the key, which is what the
+app needs. A file you own must be `0600`. Without `defaultMode`, Kubernetes mounts
+the Secret world-readable (`0644`) and the proxy refuses it.
 
 ```yaml
 spec:

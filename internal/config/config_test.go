@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -121,5 +122,27 @@ func TestAnthropicBaseURLNeverAnthropicAPI(t *testing.T) {
 		if p.GatewayURL != DefaultGatewayURL {
 			t.Fatalf("%s became the gateway: %s", v, p.GatewayURL)
 		}
+	}
+}
+
+func TestProfileNamesSafeEverywhere(t *testing.T) {
+	for _, ok := range []string{"default", "ci", "dev.east", "fdr_abc", "a-b", "nulls", "console"} {
+		if !ValidProfileName(ok) {
+			t.Errorf("%q refused", ok)
+		}
+	}
+	for _, bad := range []string{"Dev", "dev.", "nul", "con", "nul.txt", "com1", "lpt9.x", "", "-x", ".x"} {
+		if ValidProfileName(bad) {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	t.Setenv("ACOG_PROFILE", "")
+	_, err := ProfileName(&File{DefaultProfile: "Dev"}, "")
+	if err == nil || !strings.Contains(err.Error(), "default_profile in config.json") {
+		t.Fatalf("error does not say where the name came from: %v", err)
+	}
+	t.Setenv("ACOG_PROFILE", "Ci")
+	if _, err := ProfileName(&File{}, ""); err == nil || !strings.Contains(err.Error(), "ACOG_PROFILE") {
+		t.Fatalf("env source not named: %v", err)
 	}
 }

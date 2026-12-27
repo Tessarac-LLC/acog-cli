@@ -16,30 +16,64 @@ func TestKeyFilePolicy(t *testing.T) {
 		name     string
 		mode     os.FileMode
 		uid, gid uint32
+		myUID    uint32
+		linux    bool
 		ok       bool
 	}{
-		{"0600 own", 0o600, me, myGID, true},
-		{"0400 own", 0o400, me, myGID, true},
-		{"0440 fsGroup Secret (root:fsGroup)", 0o440, 0, fsGroup, true},
-		{"0400 root:fsGroup", 0o400, 0, fsGroup, true},
-		{"0640 own, group-readable (macOS staff)", 0o640, me, myGID, false},
-		{"0644 world-readable", 0o644, me, myGID, false},
-		{"0604 world-readable", 0o604, me, myGID, false},
-		{"0601 world bit", 0o601, me, myGID, false},
-		{"0660 own group-writable", 0o660, me, myGID, false},
-		{"0460 root:fsGroup group-writable", 0o460, 0, fsGroup, false},
-		{"0600 another user's file", 0o600, other, otherGID, false},
-		{"0640 another user's file in our group", 0o640, other, fsGroup, false},
-		{"0440 root file, group not ours", 0o440, 0, otherGID, false},
-		{"0440 root file, group root (not ours)", 0o440, 0, 0, false},
+		{"0600 own", 0o600, me, myGID, me, false, true},
+		{"0400 own", 0o400, me, myGID, me, true, true},
+		{"0440 fsGroup Secret (root:fsGroup) on Linux", 0o440, 0, fsGroup, me, true, true},
+		{"0440 fsGroup Secret, proxy running as root", 0o440, 0, fsGroup, 0, true, true},
+		{"0400 root:fsGroup", 0o400, 0, fsGroup, me, true, false}, // root-owned, no group bits: not ours
+		{"0440 root:staff on macOS", 0o440, 0, myGID, me, false, false},
+		{"0640 own, group-readable (macOS staff)", 0o640, me, myGID, me, false, false},
+		{"0644 world-readable", 0o644, me, myGID, me, true, false},
+		{"0604 world-readable", 0o604, me, myGID, me, true, false},
+		{"0601 world bit", 0o601, me, myGID, me, true, false},
+		{"0660 own group-writable", 0o660, me, myGID, me, true, false},
+		{"0460 root:fsGroup group-writable", 0o460, 0, fsGroup, me, true, false},
+		{"0600 another user's file", 0o600, other, otherGID, me, true, false},
+		{"0640 another user's file in our group", 0o640, other, fsGroup, me, true, false},
+		{"0440 root file, group not ours", 0o440, 0, otherGID, me, true, false},
+		{"0440 root file, group root (not ours)", 0o440, 0, 0, me, true, false},
 	}
 	for _, c := range cases {
-		err := keyFilePolicy("/k", c.mode, c.uid, c.gid, me, groups)
+		err := keyFilePolicy("/k", c.mode, c.uid, c.gid, c.myUID, groups, c.linux)
 		if (err == nil) != c.ok {
 			t.Errorf("%s: err=%v", c.name, err)
 		}
 		if err != nil && !strings.Contains(err.Error(), "mode 0") {
 			t.Errorf("%s: error does not name the mode: %v", c.name, err)
+		}
+	}
+}
+
+func TestCheckLocalKey(t *testing.T) {
+	good := strings.Repeat("a", 40)
+	for name, c := range map[string]struct {
+		in string
+		ok bool
+	}{
+		"key":               {good, true},
+		"key + newline":     {good + "\n", true},
+		"key + CRLF":        {good + "\r\n", true},
+		"short":             {"abc", false},
+		"two lines":         {good + "\n" + good, false},
+		"spaces":            {strings.Repeat("a b ", 10), false},
+		"NUL-separated env": {"A=" + good + "\x00B=c", false},
+		"oversize":          {strings.Repeat("a", maxKeyFile+1), false},
+		"exactly max":       {strings.Repeat("a", maxKeyFile), true},
+		"ssh private key":   {"-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n-----END OPENSSH PRIVATE KEY-----\n", false},
+	} {
+		k, err := checkLocalKey("/k", []byte(c.in))
+		if (err == nil) != c.ok {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err != nil && strings.Contains(err.Error(), good) {
+			t.Errorf("%s: error echoes the file contents", name)
+		}
+		if err == nil && strings.ContainsAny(k, "\r\n") {
+			t.Errorf("%s: newline kept", name)
 		}
 	}
 }
@@ -118,7 +152,7 @@ func TestLocalKeyFileRefusesFIFO(t *testing.T) {
 // Kubernetes mounts Secret files 0644 unless the volume sets defaultMode; the
 // refusal must say exactly what to change.
 func TestWorldReadableRefusalNamesDefaultMode(t *testing.T) {
-	err := keyFilePolicy("/etc/acog/local-key", 0o644, 0, 3000, 1000, []uint32{3000})
+	err := keyFilePolicy("/etc/acog/local-key", 0o644, 0, 3000, 1000, []uint32{3000}, true)
 	if err == nil || !strings.Contains(err.Error(), "mode 0644") ||
 		!strings.Contains(err.Error(), "set defaultMode: 0440 on the Secret volume") {
 		t.Fatalf("refusal: %v", err)

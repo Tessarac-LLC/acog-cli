@@ -190,13 +190,25 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          tags="$(crane ls "$IMAGE")" || { echo "::error::cannot list $IMAGE tags"; exit 1; }
+          # An empty repository (nothing pushed yet) answers NAME_UNKNOWN; only
+          # that definite answer, read from crane's final error line, counts as
+          # "no tags". Any other failure stops the release.
+          if ! tags="$(crane ls "$IMAGE" 2>"$RUNNER_TEMP/ls.err")"; then
+            cat "$RUNNER_TEMP/ls.err" >&2
+            if tail -n 1 "$RUNNER_TEMP/ls.err" | grep -q 'NAME_UNKNOWN'; then
+              tags=""
+            else
+              echo "::error::cannot list $IMAGE tags"; exit 1
+            fi
+          fi
           if grep -qxF "$VERSION" <<<"$tags"; then
-            digest="$(crane digest "$IMAGE:$VERSION" 2>/dev/null)" || { echo "::error::cannot read $IMAGE:$VERSION"; exit 1; }
+            digest="$(crane digest "$IMAGE:$VERSION")" || { echo "::error::cannot read $IMAGE:$VERSION"; exit 1; }
+            # Signed by this workflow, for this tag, from this commit.
             cosign verify "$IMAGE@$digest" \
               --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+              --certificate-github-workflow-sha "$GITHUB_SHA" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null ||
-              { echo "::error::$IMAGE:$VERSION exists but is not signed by this release; version tags are immutable"; exit 1; }
+              { echo "::error::$IMAGE:$VERSION exists but cosign could not verify it as signed by this release from this commit (or the signature service is unreachable; re-run later). Version tags are immutable."; exit 1; }
             echo "published=true" >> "$GITHUB_OUTPUT"
             echo "digest=$digest" >> "$GITHUB_OUTPUT"
           else
@@ -233,8 +245,9 @@ jobs:
           done
       # Order: copy to the commit tag, sign and attest that digest, and only
       # then add the version and `latest` tags, so no unsigned image is ever
-      # reachable by a version name. Every registry lookup fails closed: only
-      # a definite "not found" counts as absent.
+      # reachable by a version name. Version-tag immutability rests on the
+      # state step above (which also handles re-runs) and on the image
+      # concurrency group. The <sha8> tag is moved if a re-run rebuilds.
       - name: publish by digest, sign and attest
         if: steps.state.outputs.published == 'false'
         env:
@@ -251,6 +264,7 @@ jobs:
           cosign attest --yes --type slsaprovenance1 --predicate "$RUNNER_TEMP/predicate.json" "$IMAGE@$DIGEST"
           cosign verify "$IMAGE@$DIGEST" \
             --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+            --certificate-github-workflow-sha "$GITHUB_SHA" \
             --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
       - name: version and latest tags
         env:

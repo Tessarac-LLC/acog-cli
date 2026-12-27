@@ -41,12 +41,11 @@ func (a *App) configureCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			name := a.profileFlag
-			if name == "" {
-				name = "default"
-			}
-			if !config.ValidProfileName(name) {
-				return fmt.Errorf("invalid profile name %q", name)
+			// The same name every other command would use: --profile, then
+			// ACOG_PROFILE, then the configured default, then "default".
+			name, err := config.ProfileName(f, a.profileFlag)
+			if err != nil {
+				return err
 			}
 			p := f.Profiles[name]
 			fl := cmd.Flags()
@@ -290,11 +289,7 @@ func (a *App) localProxyKey(name, file string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		k := strings.TrimSpace(string(b))
-		if len(k) < 32 {
-			return "", fmt.Errorf("%s holds a key shorter than 32 characters", file)
-		}
-		return k, nil
+		return checkLocalKey(file, b)
 	}
 	st, err := a.store()
 	if err != nil {

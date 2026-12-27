@@ -110,7 +110,7 @@ readable only by you.
 |---|---|
 | sign-in refresh token and device key | the OS credential store: macOS login keychain, Windows Credential Manager, or the Linux Secret Service. Where none is reachable (a headless Linux host), owner-only files; `acog status` says which. |
 | a refresh token the credential store refused to save | an owner-only file in `signin/` under the configuration directory, used until the store works again and deleted by `acog logout`; `acog status` shows it |
-| the proxy's local key | the same as the sign-in, or a file you name with `--local-key-file` (sidecars) |
+| the proxy's local key | the same as the sign-in, or a file you name with `--local-key-file` (sidecars): yours with mode `0600`, or on Linux a root-owned Kubernetes Secret mounted `0440` with your `fsGroup`. On Windows the file's ACL is not checked; keep it under your user profile. |
 | a registered host key | an owner-only file in the configuration directory, replaced daily |
 | cached access tokens | owner-only files in the cache directory, valid for at most 15 minutes |
 
