@@ -24,6 +24,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -84,6 +85,11 @@ type Server struct {
 	emailWrong map[string]int
 	// LoginRateLimited makes POST /v1/federation/login/email answer 429.
 	LoginRateLimited bool
+	// VerifyBusy holds answers verify gives before evaluating any code, in
+	// order: a status (503 temporarily_unavailable or 429 rate_limited) and a
+	// Retry-After in seconds (0 for none). VerifyCalls counts verify requests.
+	VerifyBusy  []Busy
+	VerifyCalls int
 	// NoEmailLogin models a gateway without email sign-in (self-host): every
 	// address gets sso_required.
 	NoEmailLogin bool
@@ -585,6 +591,9 @@ type Membership struct {
 	Reason         string
 }
 
+// Busy is one verify answer given before any code is evaluated.
+type Busy struct{ Status, RetryAfter int }
+
 type emailLogin struct {
 	email   string
 	code    string
@@ -743,6 +752,20 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 	defer s.mu.Unlock()
 	jkt, ok := s.verifyDPoP(w, r, s.URL+"/v1/federation/login/email/verify")
 	if !ok {
+		return
+	}
+	s.VerifyCalls++
+	if len(s.VerifyBusy) > 0 {
+		b := s.VerifyBusy[0]
+		s.VerifyBusy = s.VerifyBusy[1:]
+		if b.RetryAfter > 0 {
+			w.Header().Set("Retry-After", strconv.Itoa(b.RetryAfter))
+		}
+		code := "temporarily_unavailable"
+		if b.Status == 429 {
+			code = "rate_limited"
+		}
+		oauthErr(w, b.Status, code, "")
 		return
 	}
 	// One description for a wrong code, an expired code and an unknown email

@@ -148,6 +148,43 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 	return t, nil
 }
 
+// Waits between verify attempts the gateway could not evaluate (503, 429).
+// The gateway gives each network only a few such attempts, shared by every
+// user behind the same address, so the CLI never retries faster than every
+// minBusyWait, follows Retry-After, backs off exponentially without it, and
+// gives up after about busyBudget.
+const (
+	minBusyWait = 5 * time.Second
+	maxBusyWait = 60 * time.Second
+	busyBudget  = 2 * time.Minute
+)
+
+// ErrBusy ends a sign-in the gateway could not evaluate for about two minutes.
+var ErrBusy = errors.New("the sign-in service is busy; try again in a minute, or run `acog login --device`")
+
+type busyWait struct {
+	next, waited time.Duration
+}
+
+func (b *busyWait) wait(ctx context.Context, o *Options, retryAfter time.Duration) error {
+	if b.next == 0 {
+		b.next = minBusyWait
+	}
+	// Retry-After is honoured as given (never shortened); without it the
+	// wait doubles from minBusyWait up to maxBusyWait.
+	d := b.next
+	if retryAfter > 0 {
+		d = max(retryAfter, minBusyWait)
+	}
+	b.next = min(b.next*2, maxBusyWait)
+	if b.waited+d > busyBudget {
+		return ErrBusy
+	}
+	b.waited += d
+	o.say("The sign-in service is busy; trying again in %d seconds...\n", int(d/time.Second))
+	return o.sleep(ctx, d)
+}
+
 func orEmpty(r io.Reader) io.Reader {
 	if r == nil {
 		return strings.NewReader("")
@@ -226,6 +263,7 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 	// The gateway allows maxWrong refused answers per login, email and
 	// authenticator codes together; after that the login is dead.
 	wrong := 0
+	busy := &busyWait{}
 	for {
 		t, err := o.Client.VerifyEmailLogin(ctx, dpop, req)
 		if err == nil {
@@ -234,6 +272,15 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 		var lr *gwclient.LoginRefusal
 		if !errors.As(err, &lr) {
 			return nil, fmt.Errorf("sign-in failed: %w", err)
+		}
+		if lr.Err.Status == 503 || lr.Err.Status == 429 {
+			// The code was not checked (the identity service is unavailable or
+			// throttled, or too many guesses for this address are in flight),
+			// so the same answer is sent again after a wait.
+			if err := busy.wait(ctx, o, lr.Err.RetryAfter); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		switch lr.Err.Code {
 		case "mfa_required":

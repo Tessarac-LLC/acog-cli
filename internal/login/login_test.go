@@ -6,6 +6,7 @@ package login
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -173,6 +174,92 @@ func TestWrongCodeThenRight(t *testing.T) {
 	}
 	if !strings.Contains(o.String(), "That code is wrong or has expired.") {
 		t.Fatalf("no wrong-code message:\n%s", o.String())
+	}
+}
+
+// When verify cannot evaluate the code (503 or 429), the CLI waits as told
+// by Retry-After, backs off exponentially without it, never faster than every
+// 5 s, and sends the same code again without asking for another.
+func TestVerifyBusyBacksOffAndRetriesSameCode(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, singleOrg())
+	e.gw.VerifyBusy = []fakegw.Busy{{Status: 503}, {Status: 503}, {Status: 429, RetryAfter: 2}, {Status: 503, RetryAfter: 30}, {Status: 503}}
+	var sleeps []time.Duration
+	var o out
+	opts := Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &o,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail)}}}
+	opts.sleep = noWait(&sleeps, nil)
+	if _, err := Login(context.Background(), opts); err != nil {
+		t.Fatalf("%v\n%s", err, o.String())
+	}
+	// 5 s, 10 s, Retry-After 2 s raised to the 5 s floor, Retry-After 30 s,
+	// then the backoff (which doubles on every busy answer) at its 60 s cap.
+	want := []time.Duration{5 * time.Second, 10 * time.Second, 5 * time.Second, 30 * time.Second, 60 * time.Second}
+	if fmt.Sprint(sleeps) != fmt.Sprint(want) {
+		t.Fatalf("waits %v, want %v", sleeps, want)
+	}
+	if n := strings.Count(o.String(), "Code from the email: "); n != 1 {
+		t.Fatalf("asked for %d codes, want 1:\n%s", n, o.String())
+	}
+	if e.gw.VerifyCalls != 6 {
+		t.Fatalf("verify called %d times, want 6", e.gw.VerifyCalls)
+	}
+	if !strings.Contains(o.String(), "The sign-in service is busy; trying again in 5 seconds...") {
+		t.Fatalf("no busy message:\n%s", o.String())
+	}
+}
+
+// Without Retry-After the waits are 5, 10, 20, 40, then 60 s at most; the CLI
+// gives up once about two minutes would be spent.
+func TestVerifyBusyGivesUpAfterAboutTwoMinutes(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, singleOrg())
+	for i := 0; i < 20; i++ {
+		e.gw.VerifyBusy = append(e.gw.VerifyBusy, fakegw.Busy{Status: 503})
+	}
+	var sleeps []time.Duration
+	opts := Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &out{},
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail)}}}
+	opts.sleep = noWait(&sleeps, nil)
+	_, err := Login(context.Background(), opts)
+	if err == nil || err.Error() != "the sign-in service is busy; try again in a minute, or run `acog login --device`" {
+		t.Fatalf("got %v", err)
+	}
+	want := []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 40 * time.Second}
+	if fmt.Sprint(sleeps) != fmt.Sprint(want) {
+		t.Fatalf("waits %v, want %v", sleeps, want)
+	}
+	var total time.Duration
+	for _, d := range sleeps {
+		total += d
+	}
+	if total > 2*time.Minute {
+		t.Fatalf("waited %v, more than two minutes", total)
+	}
+	if _, err := e.store.Get(tokens.RefreshItem("p")); err == nil {
+		t.Fatal("a failed sign-in stored credentials")
+	}
+}
+
+// A Retry-After longer than the remaining time ends the sign-in at once
+// instead of retrying early (WorkOS throttling answers 60 s).
+func TestVerifyBusyNeverRetriesBeforeRetryAfter(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, singleOrg())
+	e.gw.VerifyBusy = []fakegw.Busy{{Status: 503, RetryAfter: 60}, {Status: 503, RetryAfter: 60}, {Status: 503, RetryAfter: 60}}
+	var sleeps []time.Duration
+	opts := Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &out{},
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail)}}}
+	opts.sleep = noWait(&sleeps, nil)
+	_, err := Login(context.Background(), opts)
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("got %v", err)
+	}
+	if fmt.Sprint(sleeps) != fmt.Sprint([]time.Duration{time.Minute, time.Minute}) {
+		t.Fatalf("waits %v, want two of 60 s", sleeps)
+	}
+	if e.gw.VerifyCalls != 3 {
+		t.Fatalf("verify called %d times, want 3", e.gw.VerifyCalls)
 	}
 }
 
