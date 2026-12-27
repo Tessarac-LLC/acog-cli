@@ -70,6 +70,9 @@ type Server struct {
 	Upstream []UpstreamReq
 	// UpstreamStatus overrides the data-plane answer once (0 = normal).
 	UpstreamStatus int
+	// LostResponseWindow is how long a rotated refresh token may be
+	// re-presented (spec §4.5: 60 s). Tests set it to -1 to make any reuse fatal.
+	LostResponseWindow time.Duration
 	// AlwaysRevoked makes the data plane refuse every token as revoked.
 	AlwaysRevoked bool
 
@@ -605,7 +608,11 @@ func (s *Server) refreshGrant(w http.ResponseWriter, r *http.Request, f url.Valu
 		// re-presented rotated token: lost-response rule (spec §4.5), only with
 		// the same device key; any other reuse deletes the grant.
 		succ := s.refresh[rr.successor]
-		if jkt == g.jkt && s.Now().Sub(rr.rotatedAt) <= 60*time.Second && succ != nil && succ.rotatedAt.IsZero() && g.current == rr.successor {
+		window := s.LostResponseWindow
+		if window == 0 {
+			window = 60 * time.Second
+		}
+		if jkt == g.jkt && s.Now().Sub(rr.rotatedAt) <= window && succ != nil && succ.rotatedAt.IsZero() && g.current == rr.successor {
 			delete(s.refresh, rr.successor)
 		} else {
 			g.revoked = true

@@ -92,14 +92,24 @@ func IsCode(err error, code string) bool {
 	return errors.As(err, &e) && e.Code == code
 }
 
-// Retryable reports whether the request may succeed if retried later
-// (429, 5xx, transport errors).
+// TransportError is a request that got no complete answer (connection
+// refused or reset, timeout, response cut off). The request may or may not
+// have reached the server.
+type TransportError struct{ Err error }
+
+func (e *TransportError) Error() string { return "gateway request failed: " + e.Err.Error() }
+func (e *TransportError) Unwrap() error { return e.Err }
+
+// Retryable reports whether the request may succeed if retried: 429, 5xx, or
+// a transport failure. Local errors (not signed in, unreadable files, bad
+// configuration) are not retryable.
 func Retryable(err error) bool {
 	var e *Error
 	if errors.As(err, &e) {
 		return e.Status == 429 || e.Status >= 500
 	}
-	return err != nil
+	var te *TransportError
+	return errors.As(err, &te)
 }
 
 func clean(s string) string {
@@ -126,12 +136,12 @@ func (c *Client) do(ctx context.Context, req *http.Request) (*http.Response, []b
 	resp, err := c.HTTP.Do(req)
 	if err != nil {
 		// url.Error includes the URL only; no credential is ever in a URL.
-		return nil, nil, fmt.Errorf("gateway request failed: %w", err)
+		return nil, nil, &TransportError{Err: err}
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
-		return nil, nil, fmt.Errorf("gateway response: %w", err)
+		return nil, nil, &TransportError{Err: err}
 	}
 	if len(body) > maxBody {
 		return nil, nil, errors.New("gateway response too large")
@@ -300,13 +310,16 @@ func (c *Client) RedeemCode(ctx context.Context, d *DPoP, code, redirectURI, ver
 	if err != nil {
 		return nil, err
 	}
-	if !strings.HasPrefix(t.RefreshToken, "acog_grt_") {
+	if !validRefresh(t.RefreshToken) {
 		return nil, errors.New("gateway sign-in response has no refresh token")
 	}
 	return t, nil
 }
 
-// Refresh rotates a refresh token.
+// Refresh rotates a refresh token. A 200 answer whose access token fails
+// validation still returns the rotated refresh token (with the error), so the
+// caller can store it: the old one is spent, and re-presenting it later would
+// be treated as reuse and end the sign-in.
 func (c *Client) Refresh(ctx context.Context, d *DPoP, refreshToken string) (*TokenResponse, error) {
 	resp, body, err := c.postDPoP(ctx, d, "/v1/oauth/token", url.Values{
 		"grant_type":    {"refresh_token"},
@@ -318,13 +331,21 @@ func (c *Client) Refresh(ctx context.Context, d *DPoP, refreshToken string) (*To
 	}
 	t, err := parseToken(resp, body)
 	if err != nil {
+		if resp.StatusCode == http.StatusOK {
+			var partial TokenResponse
+			if json.Unmarshal(body, &partial) == nil && validRefresh(partial.RefreshToken) {
+				return &TokenResponse{RefreshToken: partial.RefreshToken}, err
+			}
+		}
 		return nil, err
 	}
-	if !strings.HasPrefix(t.RefreshToken, "acog_grt_") {
+	if !validRefresh(t.RefreshToken) {
 		return nil, errors.New("gateway refresh response has no rotated refresh token")
 	}
 	return t, nil
 }
+
+func validRefresh(rt string) bool { return strings.HasPrefix(rt, "acog_grt_") && len(rt) <= 512 }
 
 // Revoke ends a sign-in grant (RFC 7009 shape). Unknown tokens are success.
 func (c *Client) Revoke(ctx context.Context, d *DPoP, refreshToken string) error {

@@ -36,6 +36,17 @@ type Options struct {
 	OpenBrowser func(string) error
 	Out         io.Writer
 	Timeout     time.Duration
+	// Lock runs f holding the profile lock, so storing the new sign-in never
+	// interleaves with a refresher (spec §4.5: one refresher per profile).
+	// nil runs f directly (tests that do not exercise the race).
+	Lock func(f func() error) error
+}
+
+func withLock(lock func(func() error) error, f func() error) error {
+	if lock == nil {
+		return f()
+	}
+	return lock(f)
 }
 
 type result struct {
@@ -151,42 +162,57 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 		return nil, err
 	}
 
-	// Best effort: end the grant this login replaces, with its own device key.
-	if old, err := o.Store.Get(tokens.RefreshItem(o.Profile)); err == nil {
-		if ok, err := tokens.LoadDeviceKey(o.Store, o.Profile); err == nil {
-			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = o.Client.Revoke(rctx, gwclient.NewDPoP(ok), string(old))
-			cancel()
-		}
-	}
 	pemKey, err := jose.MarshalPrivateKey(key)
 	if err != nil {
 		return nil, err
 	}
-	if err := o.Store.Set(tokens.DeviceKeyItem(o.Profile), pemKey); err != nil {
-		return nil, fmt.Errorf("store device key in %s: %w", o.Store.Location(), err)
-	}
-	if err := o.Store.Set(tokens.RefreshItem(o.Profile), []byte(t.RefreshToken)); err != nil {
-		return nil, fmt.Errorf("store refresh token in %s: %w", o.Store.Location(), err)
+	err = withLock(o.Lock, func() error {
+		// Best effort: end the grant this login replaces, at the gateway that
+		// issued it, with its own device key.
+		if old, err := o.Store.Get(tokens.RefreshItem(o.Profile)); err == nil {
+			oldGW, gerr := o.Store.Get(tokens.GatewayItem(o.Profile))
+			ok, kerr := tokens.LoadDeviceKey(o.Store, o.Profile)
+			if gerr == nil && kerr == nil {
+				rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = gwclient.New(string(oldGW), o.Client.UserAgent).Revoke(rctx, gwclient.NewDPoP(ok), string(old))
+				cancel()
+			}
+		}
+		if err := o.Store.Set(tokens.DeviceKeyItem(o.Profile), pemKey); err != nil {
+			return fmt.Errorf("store device key in %s: %w", o.Store.Location(), err)
+		}
+		if err := o.Store.Set(tokens.RefreshItem(o.Profile), []byte(t.RefreshToken)); err != nil {
+			return fmt.Errorf("store refresh token in %s: %w", o.Store.Location(), err)
+		}
+		if err := o.Store.Set(tokens.GatewayItem(o.Profile), []byte(o.Client.Base)); err != nil {
+			return fmt.Errorf("store sign-in gateway in %s: %w", o.Store.Location(), err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return t, nil
 }
 
-// Logout revokes the grant server-side (best effort) and deletes local state.
-// It reports whether the server confirmed the revocation.
-func Logout(ctx context.Context, profile string, c *gwclient.Client, st secrets.Store) (bool, error) {
+// Logout revokes the grant server-side (best effort, at the gateway that
+// issued it) and deletes local state. It reports whether the server confirmed
+// the revocation. Run it under the profile lock (see Options.Lock).
+func Logout(ctx context.Context, profile, userAgent string, st secrets.Store) (bool, error) {
 	confirmed := false
 	rt, err := st.Get(tokens.RefreshItem(profile))
 	if err == nil {
-		if k, kerr := tokens.LoadDeviceKey(st, profile); kerr == nil {
-			if c.Revoke(ctx, gwclient.NewDPoP(k), string(rt)) == nil {
+		gw, gerr := st.Get(tokens.GatewayItem(profile))
+		k, kerr := tokens.LoadDeviceKey(st, profile)
+		if gerr == nil && kerr == nil {
+			if gwclient.New(string(gw), userAgent).Revoke(ctx, gwclient.NewDPoP(k), string(rt)) == nil {
 				confirmed = true
 			}
 		}
 	} else if !errors.Is(err, secrets.ErrNotFound) {
 		return false, err
 	}
-	for _, item := range []string{tokens.RefreshItem(profile), tokens.DeviceKeyItem(profile)} {
+	for _, item := range []string{tokens.RefreshItem(profile), tokens.DeviceKeyItem(profile), tokens.GatewayItem(profile)} {
 		if err := st.Delete(item); err != nil {
 			return confirmed, fmt.Errorf("delete %s from %s: %w", item, st.Location(), err)
 		}

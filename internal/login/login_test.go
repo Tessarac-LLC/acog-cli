@@ -207,7 +207,7 @@ func TestDeniedConsent(t *testing.T) {
 func TestLogoutRevokesAndDeletes(t *testing.T) {
 	e := setup(t)
 	e.login(t)
-	ok, err := Logout(context.Background(), "p", e.cl, e.store)
+	ok, err := Logout(context.Background(), "p", "test", e.store)
 	if err != nil || !ok {
 		t.Fatalf("logout: confirmed=%v err=%v", ok, err)
 	}
@@ -222,7 +222,7 @@ func TestLogoutRevokesAndDeletes(t *testing.T) {
 		t.Fatal("device key left behind")
 	}
 	// logout when signed out is not an error
-	if _, err := Logout(context.Background(), "p", e.cl, e.store); err != nil {
+	if _, err := Logout(context.Background(), "p", "test", e.store); err != nil {
 		t.Fatal(err)
 	}
 }

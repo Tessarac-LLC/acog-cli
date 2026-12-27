@@ -3,6 +3,8 @@ package tokens
 import (
 	"context"
 	"errors"
+	"net/http"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -141,7 +143,8 @@ func TestStatusUnavailableKeepsToken(t *testing.T) {
 	ctx := context.Background()
 	t1, _ := m.Get(ctx)
 	f.clk.Add(31 * time.Second)
-	m.Client = gwclient.New("http://127.0.0.1:1", "x") // status endpoint unreachable
+	// Same gateway, but the status endpoint is unreachable.
+	m.Client = &gwclient.Client{Base: f.gw.GatewayURL(), HTTP: &http.Client{Transport: failRT{}}}
 	t2, err := m.Get(ctx)
 	if err != nil || t2 != t1 {
 		t.Fatalf("unavailable status must keep the cached token: %v", err)
@@ -177,9 +180,11 @@ func TestScenario19_ConcurrentHelpersOneExchange(t *testing.T) {
 	}
 }
 
+// Spec §4.5/§9: a waiter that cannot get the lock within LockWait reads the
+// cache the lock holder wrote, and exits non-zero if there is none.
 func TestLockTimeoutReadsCacheOrFails(t *testing.T) {
 	old := LockWait
-	LockWait = 200 * time.Millisecond
+	LockWait = 300 * time.Millisecond
 	t.Cleanup(func() { LockWait = old })
 	f := newFixture(t)
 	m := f.manager(&staticSource{gw: f.gw})
@@ -188,15 +193,25 @@ func TestLockTimeoutReadsCacheOrFails(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer held.Release()
-	_, err = m.Get(context.Background())
-	if err == nil {
+	start := time.Now()
+	if _, err := m.Get(context.Background()); err == nil {
 		t.Fatal("expected a non-zero exit when the lock is held and nothing is cached")
 	}
-	// Now cache a valid token by writing it as the lock holder would.
-	_ = m.write(&Entry{Token: "acog_fat_cached", ExpiresAt: f.clk.Now().Add(200 * time.Second), CheckedAt: f.clk.Now()})
-	got, err := m.Replace(context.Background(), "acog_fat_other")
-	if err != nil || got != "acog_fat_cached" {
-		t.Fatalf("waiter should read the cache after its wait: %q %v", got, err)
+	if d := time.Since(start); d < LockWait {
+		t.Fatalf("gave up after %s, before the lock wait", d)
+	}
+	// The holder writes a fresh token while the waiter is blocked.
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		_ = m.write(&Entry{Token: "acog_fat_fromholder", ExpiresAt: f.clk.Now().Add(200 * time.Second),
+			CheckedAt: f.clk.Now(), Gateway: f.gw.GatewayURL()})
+	}()
+	got, err := m.Get(context.Background())
+	if err != nil || got != "acog_fat_fromholder" {
+		t.Fatalf("waiter should read the holder's token after its wait: %q %v", got, err)
+	}
+	if f.gw.TokenCount() != 0 {
+		t.Fatal("a waiter exchanged while another process held the lock")
 	}
 }
 
@@ -232,4 +247,41 @@ func TestPermanentRefusalNotRetried(t *testing.T) {
 
 func statusCalls(g *fakegw.Server) int {
 	return fakegw.Get(g, func(s *fakegw.Server) int { return s.StatusCalls })
+}
+
+type failRT struct{}
+
+func (failRT) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("connection refused")
+}
+
+// Red-team finding 1 (cache half): a token cached for one gateway is never
+// served for another, even for the same profile and source.
+func TestCacheNeverServesAnotherGateway(t *testing.T) {
+	f := newFixture(t)
+	src := &staticSource{gw: f.gw}
+	tokA, err := f.manager(src).Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := fakegw.New()
+	defer other.Close()
+	other.IssuerKey, other.Audience, other.Now = f.gw.IssuerKey, f.gw.Audience, f.clk.Now
+	cl := gwclient.New(other.GatewayURL(), "t")
+	mB := &Manager{Profile: "p", Dirs: f.dirs, Client: cl, Now: f.clk.Now,
+		Fetcher: &AssertionFetcher{Source: src, Audience: f.gw.Audience, RuleID: f.gw.RuleID, OrgID: f.gw.OrgID, Client: cl}}
+	tokB, err := mB.Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tokB == tokA {
+		t.Fatal("gateway A's cached token was returned for gateway B")
+	}
+	// A cache file written for A but read under B's name is refused too.
+	b, _ := os.ReadFile(f.manager(src).cachePath())
+	_ = os.WriteFile(mB.cachePath(), b, 0o600)
+	tokB2, _ := mB.Get(context.Background())
+	if tokB2 == tokA {
+		t.Fatal("an entry recorded for gateway A was served for gateway B")
+	}
 }

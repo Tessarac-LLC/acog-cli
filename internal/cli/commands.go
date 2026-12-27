@@ -107,7 +107,8 @@ func (a *App) loginCmd() *cobra.Command {
 				return err
 			}
 			opts := login.Options{Profile: name, Client: gwclient.New(p.GatewayURL, a.userAgent()), Store: st,
-				Resource: p.GatewayURL, Out: a.Stderr}
+				Resource: p.GatewayURL, Out: a.Stderr,
+				Lock: func(f func() error) error { return a.withProfileLockWait(cmd.Context(), name, 30*time.Second, f) }}
 			if !noBrowser {
 				opts.OpenBrowser = a.OpenBrowser
 			}
@@ -144,12 +145,17 @@ func (a *App) logoutCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			ctx, cancel := withTimeout(cmd.Context(), 15*time.Second)
+			ctx, cancel := withTimeout(cmd.Context(), 45*time.Second)
 			defer cancel()
-			confirmed, err := login.Logout(ctx, name, gwclient.New(p.GatewayURL, a.userAgent()), st)
-			if m, merr := a.manager(name, p, "signin"); merr == nil {
-				m.Clear()
-			}
+			var confirmed bool
+			err = a.withProfileLockWait(ctx, name, 30*time.Second, func() error {
+				var lerr error
+				confirmed, lerr = login.Logout(ctx, name, a.userAgent(), st)
+				if m, merr := a.manager(name, p, "signin"); merr == nil {
+					m.Clear()
+				}
+				return lerr
+			})
 			if err != nil {
 				return err
 			}
@@ -434,11 +440,15 @@ enrolment, ` + "`acog token --source registered`" + ` signs in with the host key
 }
 
 func (a *App) withProfileLock(ctx context.Context, name string, f func() error) error {
-	lctx, cancel := context.WithTimeout(ctx, tokens.LockWait)
+	return a.withProfileLockWait(ctx, name, tokens.LockWait, f)
+}
+
+func (a *App) withProfileLockWait(ctx context.Context, name string, wait time.Duration, f func() error) error {
+	lctx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	l, err := lock.Acquire(lctx, tokens.LockPath(a.Dirs, name))
 	if err != nil {
-		return err
+		return fmt.Errorf("profile %q is busy (another acog process holds its lock): %w", name, err)
 	}
 	defer l.Release()
 	return f()
@@ -471,8 +481,12 @@ func (a *App) statusCmd() *cobra.Command {
 				fmt.Fprintf(w, "secret storage: unavailable (%v)\n", err)
 			}
 			if rs, err := tokens.LoadRegState(a.Dirs, name); err == nil {
-				fmt.Fprintf(w, "registered:     lineage %s, rule %s, key %s… created %s\n",
-					rs.LineageID, rs.RuleID, rs.Kid[:8], rs.KeyCreatedAt.Format(time.RFC3339))
+				kid := rs.Kid
+				if len(kid) > 8 {
+					kid = kid[:8] + "…"
+				}
+				fmt.Fprintf(w, "registered:     lineage %s, rule %s, key %s created %s\n",
+					rs.LineageID, rs.RuleID, kid, rs.KeyCreatedAt.Format(time.RFC3339))
 			}
 			return nil
 		},

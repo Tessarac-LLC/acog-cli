@@ -35,6 +35,13 @@ var (
 	PreExpiry     = 60 * time.Second
 	CheckInterval = 30 * time.Second
 	LockWait      = 8 * time.Second
+	// FetchBudget bounds one fetch including retries, so the profile lock is
+	// never held for long (a Retry-After longer than what is left ends the
+	// attempt instead of sleeping with the lock held).
+	FetchBudget = 10 * time.Second
+	// RevokedJitter spreads re-exchanges after a revocation or a store flush
+	// (spec §9), so a fleet does not re-exchange in the same instant.
+	RevokedJitter = 2 * time.Second
 )
 
 // Fetcher obtains a fresh access token from the gateway. It runs with the
@@ -51,6 +58,9 @@ type Entry struct {
 	ExpiresAt time.Time `json:"expires_at"`
 	CheckedAt time.Time `json:"checked_at"`
 	Source    string    `json:"source"`
+	// Gateway is the gateway the token was issued by; an entry is never used
+	// against another gateway.
+	Gateway string `json:"gateway"`
 }
 
 // Manager gets tokens for one profile and source.
@@ -78,7 +88,7 @@ func (m *Manager) log(s string) {
 }
 
 func (m *Manager) cachePath() string {
-	h := sha256.Sum256([]byte(m.Fetcher.ID()))
+	h := sha256.Sum256([]byte(m.Fetcher.ID() + "|" + m.Client.Base))
 	return filepath.Join(m.Dirs.State, "tokens", m.Profile+"-"+hex.EncodeToString(h[:8])+".json")
 }
 
@@ -100,8 +110,8 @@ func (m *Manager) read() (*Entry, error) {
 		return nil, err
 	}
 	var e Entry
-	if json.Unmarshal(b, &e) != nil || e.Token == "" {
-		return nil, nil // corrupt cache: treat as empty, it is rewritten
+	if json.Unmarshal(b, &e) != nil || e.Token == "" || e.Gateway != m.Client.Base {
+		return nil, nil // corrupt, or for another gateway: treat as empty, it is rewritten
 	}
 	return &e, nil
 }
@@ -154,6 +164,13 @@ func (m *Manager) get(ctx context.Context, bad string) (string, error) {
 			bad = e.Token
 		}
 	}
+	if bad != "" {
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(jitter(RevokedJitter)):
+		}
+	}
 
 	lctx, cancel := context.WithTimeout(ctx, LockWait)
 	l, err := lock.Acquire(lctx, LockPath(m.Dirs, m.Profile))
@@ -173,13 +190,15 @@ func (m *Manager) get(ctx context.Context, bad string) (string, error) {
 	if e, _ := m.read(); m.usable(e) && e.Token != bad && (bad != "" || e.CheckedAt.After(m.now().Add(-CheckInterval))) {
 		return e.Token, nil
 	}
-	t, err := m.fetchWithRetry(ctx)
+	fctx, cancel := context.WithTimeout(ctx, FetchBudget)
+	t, err := m.fetchWithRetry(fctx)
+	cancel()
 	if err != nil {
 		return "", err
 	}
 	now := m.now()
 	ne := &Entry{Token: t.AccessToken, ExpiresAt: now.Add(time.Duration(t.ExpiresIn) * time.Second),
-		CheckedAt: now, Source: m.Fetcher.ID()}
+		CheckedAt: now, Source: m.Fetcher.ID(), Gateway: m.Client.Base}
 	if err := m.write(ne); err != nil {
 		m.log("could not write the token cache: " + err.Error())
 	}
@@ -218,7 +237,7 @@ func (m *Manager) fetchWithRetry(ctx context.Context) (*gwclient.TokenResponse, 
 func (m *Manager) Seed(t *gwclient.TokenResponse) error {
 	now := m.now()
 	return m.write(&Entry{Token: t.AccessToken, ExpiresAt: now.Add(time.Duration(t.ExpiresIn) * time.Second),
-		CheckedAt: now, Source: m.Fetcher.ID()})
+		CheckedAt: now, Source: m.Fetcher.ID(), Gateway: m.Client.Base})
 }
 
 // Clear deletes the cached token.
@@ -226,6 +245,9 @@ func (m *Manager) Clear() { _ = os.Remove(m.cachePath()) }
 
 // jitter returns a uniform duration in [0, limit) from crypto/rand.
 func jitter(limit time.Duration) time.Duration {
+	if limit <= 0 {
+		return 0
+	}
 	n, err := rand.Int(rand.Reader, big.NewInt(int64(limit)))
 	if err != nil {
 		return limit / 2
