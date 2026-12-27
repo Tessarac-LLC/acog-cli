@@ -82,6 +82,9 @@ type Server struct {
 	mailbox  map[string]string // email -> last sign-in code sent
 	// LoginRateLimited makes POST /v1/federation/login/email answer 429.
 	LoginRateLimited bool
+	// NoEmailLogin models a gateway without email sign-in (self-host): every
+	// address gets sso_required.
+	NoEmailLogin bool
 	// DeviceInterval is the poll interval the device flow announces (seconds).
 	DeviceInterval int
 	// SlowDownNext answers the next device poll with slow_down.
@@ -704,6 +707,10 @@ func (s *Server) handleLoginEmail(w http.ResponseWriter, r *http.Request) {
 	}
 	if !strings.Contains(in.Email, "@") {
 		oauthErr(w, 400, "invalid_request", "email")
+		return
+	}
+	if s.NoEmailLogin {
+		oauthErr(w, 400, "sso_required", "")
 		return
 	}
 	id := "lgn_" + jose.RandomID(12)

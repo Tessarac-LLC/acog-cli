@@ -181,6 +181,12 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 		}
 	}
 	start, err := o.Client.StartEmailLogin(ctx, email)
+	if gwclient.IsCode(err, "sso_required") {
+		// The gateway has no email sign-in (for example a self-hosted
+		// installation): every address gets this answer.
+		o.say("This gateway signs in on a web page. Continuing with device sign-in.\n")
+		return deviceLogin(ctx, o, dpop)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("could not start sign-in: %w", err)
 	}
@@ -241,8 +247,16 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 			}
 			req.OrgID = org
 		case "sso_required":
-			o.say("Your organization signs in through its SSO provider. Continuing with device sign-in.\n")
+			// SSO, an organization that does not allow email codes, a second
+			// factor other than TOTP, or a step such as enrolling MFA: the
+			// console's own sign-in on the approval page handles each.
+			o.say("Your account finishes signing in on a web page (for example, your organization uses SSO). Continuing with device sign-in.\n")
 			return deviceLogin(ctx, o, dpop)
+		case "access_denied":
+			if req.OrgID != "" {
+				return nil, fmt.Errorf("you cannot use the gateway with organization %s: run `acog login --org <another>`, or with ACOG_ORGANIZATION_ID and the profile's organization unset to choose from a list", gwclient.Clean(req.OrgID))
+			}
+			return nil, fmt.Errorf("sign-in failed: %w", err)
 		case "invalid_grant":
 			wrong++
 			if wrong >= maxWrong || strings.Contains(lr.Err.Description, "too many attempts") {

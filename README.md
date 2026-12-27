@@ -106,7 +106,8 @@ Signed in (profile "default"). Device key and refresh token stored in: macOS log
 
 **SSO organizations, and `acog login --device`.** An organization that requires its
 own identity provider signs in through that provider's web page, so `acog` switches to
-device sign-in (RFC 8628). It prints a short URL and a code; open the URL on any
+device sign-in (RFC 8628). It does the same when the account needs a step the terminal
+cannot do safely, and on a self-hosted gateway without email sign-in. It prints a short URL and a code; open the URL on any
 device (a phone is fine), sign in there, check the details, and approve. `acog` waits
 and finishes by itself. This works over SSH and on machines with no browser at all.
 Only approve a code that your own terminal printed: someone who sends you a code to
