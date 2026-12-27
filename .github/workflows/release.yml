@@ -347,7 +347,7 @@ jobs:
           staged="$STAGING:$sha8-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
             --build-arg VERSION="$VERSION" --build-arg COMMIT="$GITHUB_SHA" \
-            --build-arg BUILD_DATE="$(git log -1 --format=%cI)" \
+            --build-arg BUILD_DATE="$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)" \
             --push -t "$staged" .
           digest="$(crane digest "$staged")"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
