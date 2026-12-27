@@ -2,11 +2,13 @@
 // Copyright 2026 Tessarac
 
 // Package fakegw is an in-process stand-in for the ACOG gateway used by the
-// helper's tests: gateway-auth's token, authorize, revoke, enrol and rollover
-// endpoints (token exchange, sign-in and registered-key routes) and the data
-// plane's token status and model routes.
+// helper's tests: gateway-auth's token, email and device sign-in, revoke,
+// enrol and rollover endpoints, a stand-in identity provider (accounts,
+// emailed codes, TOTP, memberships, SSO), and the data plane's token status
+// and model routes.
 //
-// It verifies what the real server must verify (DPoP proofs and nonces, PKCE,
+// It verifies what the real server must verify (DPoP proofs and nonces, key
+// binding of sign-in codes,
 // refresh rotation with the lost-response rule, strict replay for registered
 // keys, clone detection) so that the helper's tests fail if the helper sends
 // something a correct server would refuse.
@@ -58,7 +60,8 @@ type Server struct {
 	ExchangeDelay time.Duration
 
 	tokens   map[string]*token // access token -> record
-	codes    map[string]*code
+	logins   map[string]*emailLogin
+	devices  map[string]*deviceAuth
 	grants   map[string]*grant
 	refresh  map[string]*refreshRec // refresh token -> record
 	jtis     map[string]bool        // DPoP jti replay
@@ -74,8 +77,19 @@ type Server struct {
 	Upstream []UpstreamReq
 	// UpstreamStatus overrides the data-plane answer once (0 = normal).
 	UpstreamStatus int
-	// CodeSuffix is appended to issued authorization codes (opaque-code tests).
-	CodeSuffix string
+	// Accounts are the identity provider's users, by email.
+	Accounts map[string]*Account
+	mailbox  map[string]string // email -> last sign-in code sent
+	// LoginRateLimited makes POST /v1/federation/login/email answer 429.
+	LoginRateLimited bool
+	// DeviceInterval is the poll interval the device flow announces (seconds).
+	DeviceInterval int
+	// SlowDownNext answers the next device poll with slow_down.
+	SlowDownNext bool
+	// DevicePolls counts device-flow token requests.
+	DevicePolls int
+	// LoginOrg is the organisation the last sign-in was issued for.
+	LoginOrg string
 	// LostResponseWindow is how long a rotated refresh token may be
 	// re-presented (60 s). Tests set it to -1 to make any reuse fatal.
 	LostResponseWindow time.Duration
@@ -96,8 +110,9 @@ type Server struct {
 	LastRevoked string
 	// EnrollLineage, EnrollRule and EnrollAudience override the enrol answer.
 	EnrollLineage, EnrollRule, EnrollAudience string
-	// KeyStorage records key_storage from the last redemption and enrolment.
-	RedeemKeyStorage, EnrollKeyStorage string
+	// LoginKeyStorage and EnrollKeyStorage record key_storage from the last
+	// sign-in (email or device) and enrolment.
+	LoginKeyStorage, EnrollKeyStorage string
 }
 
 // UpstreamReq is one request the fake data plane received.
@@ -112,12 +127,6 @@ type token struct {
 	expires time.Time
 	revoked bool
 	grant   string
-}
-
-type code struct {
-	challenge, redirect, jkt, resource string
-	expires                            time.Time
-	used                               bool
 }
 
 type grant struct {
@@ -154,7 +163,8 @@ func New() *Server {
 	s := &Server{
 		Now: time.Now, OrgID: "org_test", RuleID: "fdr_oidc", IssuerKey: ik,
 		Issuer: "https://issuer.example", Lifetime: 300 * time.Second,
-		tokens: map[string]*token{}, codes: map[string]*code{}, grants: map[string]*grant{},
+		tokens: map[string]*token{}, logins: map[string]*emailLogin{}, devices: map[string]*deviceAuth{},
+		Accounts: map[string]*Account{}, mailbox: map[string]string{}, grants: map[string]*grant{},
 		refresh: map[string]*refreshRec{}, jtis: map[string]bool{}, replay: map[string]bool{},
 		lineages: map[string]*lineage{}, enrCodes: map[string]*enrCode{},
 	}
@@ -284,8 +294,12 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	switch r.URL.Path {
 	case "/v1/oauth/token", "/anthropic/v1/oauth/token":
 		s.handleToken(w, r)
-	case "/v1/federation/authorize":
-		s.handleAuthorize(w, r)
+	case "/v1/federation/login/email":
+		s.handleLoginEmail(w, r)
+	case "/v1/federation/login/email/verify":
+		s.handleLoginVerify(w, r)
+	case "/v1/federation/device/authorize":
+		s.handleDeviceAuthorize(w, r)
 	case "/v1/federation/revoke":
 		s.handleRevoke(w, r)
 	case "/v1/federation/enroll":
@@ -397,8 +411,8 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	switch grantType {
 	case "urn:ietf:params:oauth:grant-type:jwt-bearer":
 		s.exchange(w, r, js)
-	case "authorization_code":
-		s.redeem(w, r, form)
+	case deviceGrant:
+		s.deviceToken(w, r, form)
 	case "refresh_token":
 		s.refreshGrant(w, r, form)
 	default:
@@ -548,58 +562,312 @@ func (s *Server) verifyDPoP(w http.ResponseWriter, r *http.Request, htu string) 
 	return j.Thumbprint(), true
 }
 
-func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	redirect := q.Get("redirect_uri")
-	ru, err := url.Parse(redirect)
-	if err != nil || ru.Scheme != "http" || ru.Hostname() != "127.0.0.1" || ru.Path != "/callback" {
-		http.Error(w, "bad redirect_uri", 400)
-		return
-	}
-	if q.Get("client_id") != "acog-cli" || q.Get("response_type") != "code" ||
-		q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" ||
-		q.Get("scope") != "gateway:proxy" || q.Get("dpop_jkt") == "" || q.Get("state") == "" {
-		http.Error(w, "bad authorize request", 400)
-		return
-	}
-	// The real gateway's codes are self-authenticating: acog_gac_<base62>_<base64url MAC>
-	// (the MAC holds "_" and "-"); CodeSuffix lets a test add characters that
-	// need URL escaping. The helper must treat the code as opaque.
-	c := "acog_gac_" + strings.NewReplacer("-", "a", "_", "b").Replace(jose.RandomID(16)) + "_" + jose.RandomID(32) + "-_" + s.CodeSuffix
-	s.mu.Lock()
-	s.codes[c] = &code{challenge: q.Get("code_challenge"), redirect: redirect, jkt: q.Get("dpop_jkt"),
-		resource: q.Get("resource"), expires: s.Now().Add(60 * time.Second)}
-	s.mu.Unlock()
-	v := url.Values{"code": {c}, "state": {q.Get("state")}}
-	// Test fake: redirect_uri was checked above to be http://127.0.0.1:<port>/callback.
-	http.Redirect(w, r, redirect+"?"+v.Encode(), http.StatusFound) // nosemgrep: go.lang.security.injection.open-redirect.open-redirect
+// ---- sign-in (email code, TOTP, organisation choice, SSO, device flow) ----
+
+const deviceGrant = "urn:ietf:params:oauth:grant-type:device_code"
+
+// Account is a user of the stand-in identity provider.
+type Account struct {
+	TOTP        string // the expected authenticator code; empty = no second factor
+	SSO         bool   // the organisation enforces SSO (email codes refused)
+	Memberships []Membership
 }
 
-func (s *Server) redeem(w http.ResponseWriter, r *http.Request, f url.Values) {
+// Membership is one organisation of an account.
+type Membership struct {
+	OrgID, OrgName string
+	CanUse         bool
+	Reason         string
+}
+
+type emailLogin struct {
+	email   string
+	code    string
+	expires time.Time
+	wrong   int
+	used    bool
+}
+
+type deviceAuth struct {
+	userCode   string
+	jkt        string
+	keyStorage string
+	expires    time.Time
+	approved   bool
+	denied     bool
+	org        string
+	used       bool
+}
+
+// AddAccount registers an identity-provider user.
+func (s *Server) AddAccount(email string, a *Account) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	jkt, ok := s.verifyDPoP(w, r, s.URL+"/v1/oauth/token")
+	s.Accounts[email] = a
+}
+
+// Mailbox returns the last sign-in code emailed to email ("" if none).
+func (s *Server) Mailbox(email string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mailbox[email]
+}
+
+// LastUserCode returns the most recent unexpired device user code.
+func (s *Server) LastUserCode() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last *deviceAuth
+	for _, d := range s.devices {
+		if last == nil || d.expires.After(last.expires) {
+			last = d
+		}
+	}
+	if last == nil {
+		return ""
+	}
+	return last.userCode
+}
+
+// ApproveDevice approves a device sign-in for org, as the console page would.
+func (s *Server) ApproveDevice(userCode, org string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.devices {
+		if d.userCode == userCode && !d.used {
+			d.approved, d.org = true, org
+			return true
+		}
+	}
+	return false
+}
+
+// DenyDevice denies a device sign-in.
+func (s *Server) DenyDevice(userCode string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.devices {
+		if d.userCode == userCode {
+			d.denied = true
+		}
+	}
+}
+
+// ExpireDevices makes every device code expire.
+func (s *Server) ExpireDevices() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.devices {
+		d.expires = s.Now().Add(-time.Second)
+	}
+}
+
+// DeviceKeyStorage returns the key_storage sent with the last device sign-in.
+func (s *Server) DeviceKeyStorage() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.devices {
+		return d.keyStorage
+	}
+	return ""
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		oauthErr(w, 400, "invalid_request", "POST application/json only")
+		return false
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(v); err != nil {
+		oauthErr(w, 400, "invalid_request", "bad json")
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleLoginEmail(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Email string `json:"email"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.LoginRateLimited {
+		w.Header().Set("Retry-After", "30")
+		oauthErr(w, 429, "slow_down", "too many sign-in requests")
+		return
+	}
+	if !strings.Contains(in.Email, "@") {
+		oauthErr(w, 400, "invalid_request", "email")
+		return
+	}
+	id := "lgn_" + jose.RandomID(12)
+	l := &emailLogin{email: in.Email, expires: s.Now().Add(10 * time.Minute)}
+	// Unknown addresses get the same answer and no email (no enumeration).
+	if _, ok := s.Accounts[in.Email]; ok {
+		n, _ := jose.B64().DecodeString(jose.RandomID(4))
+		l.code = fmt.Sprintf("%06d", (int(n[0])<<16|int(n[1])<<8|int(n[2]))%1000000)
+		s.mailbox[in.Email] = l.code
+	}
+	s.logins[id] = l
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"login_id": id, "expires_in": 600})
+}
+
+func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		LoginID    string `json:"login_id"`
+		Code       string `json:"code"`
+		TOTPCode   string `json:"totp_code"`
+		OrgID      string `json:"org_id"`
+		KeyStorage string `json:"key_storage"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	jkt, ok := s.verifyDPoP(w, r, s.URL+"/v1/federation/login/email/verify")
 	if !ok {
 		return
 	}
-	c := s.codes[f.Get("code")]
-	if c == nil || c.used || !s.Now().Before(c.expires) || f.Get("client_id") != "acog-cli" ||
-		f.Get("redirect_uri") != c.redirect || c.jkt != jkt || f.Get("resource") != c.resource {
-		oauthErr(w, 400, "invalid_grant", "")
+	l := s.logins[in.LoginID]
+	if l == nil || l.used || !s.Now().Before(l.expires) || l.wrong >= 5 {
+		oauthErr(w, 400, "invalid_grant", "the code is wrong or has expired")
 		return
 	}
-	sum := sha256.Sum256([]byte(f.Get("code_verifier")))
-	if subtle.ConstantTimeCompare([]byte(jose.B64().EncodeToString(sum[:])), []byte(c.challenge)) != 1 {
-		oauthErr(w, 400, "invalid_grant", "pkce")
+	if l.code == "" || subtle.ConstantTimeCompare([]byte(in.Code), []byte(l.code)) != 1 {
+		l.wrong++
+		oauthErr(w, 400, "invalid_grant", "the code is wrong or has expired")
 		return
 	}
-	c.used = true
-	s.RedeemKeyStorage = f.Get("key_storage")
+	acct := s.Accounts[l.email]
+	if acct.SSO {
+		oauthErr(w, 400, "sso_required", "your organisation signs in with SSO")
+		return
+	}
+	if acct.TOTP != "" {
+		if in.TOTPCode == "" {
+			oauthErr(w, 400, "mfa_required", "")
+			return
+		}
+		if in.TOTPCode != acct.TOTP {
+			l.wrong++
+			oauthErr(w, 400, "invalid_grant", "the authenticator code is wrong")
+			return
+		}
+	}
+	org, ok := pickOrg(acct.Memberships, in.OrgID)
+	if !ok {
+		ms := []map[string]any{}
+		for _, m := range acct.Memberships {
+			ms = append(ms, map[string]any{"org_id": m.OrgID, "org_name": m.OrgName, "can_use": m.CanUse, "reason": m.Reason})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(400)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "org_selection_required", "memberships": ms})
+		return
+	}
+	l.used = true
+	s.LoginKeyStorage, s.LoginOrg = in.KeyStorage, org
 	g := &grant{id: "ogr_" + jose.RandomID(6), jkt: jkt}
 	s.grants[g.id] = g
 	rt := s.newRefresh(g)
 	tok, life := s.mint(g.id)
 	s.writeToken(w, tok, life, rt)
+}
+
+// pickOrg resolves the organisation: the one asked for if usable, else the
+// only usable one when nothing was asked.
+func pickOrg(ms []Membership, asked string) (string, bool) {
+	var usable []string
+	for _, m := range ms {
+		if m.CanUse {
+			if m.OrgID == asked {
+				return asked, true
+			}
+			usable = append(usable, m.OrgID)
+		}
+	}
+	if asked == "" && len(usable) == 1 {
+		return usable[0], true
+	}
+	return "", false
+}
+
+func (s *Server) handleDeviceAuthorize(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		ClientID   string `json:"client_id"`
+		Scope      string `json:"scope"`
+		DPoPJKT    string `json:"dpop_jkt"`
+		KeyStorage string `json:"key_storage"`
+	}
+	if !decodeJSON(w, r, &in) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	jkt, ok := s.verifyDPoP(w, r, s.URL+"/v1/federation/device/authorize")
+	if !ok {
+		return
+	}
+	if in.ClientID != "acog-cli" || in.Scope != "gateway:proxy" || (in.DPoPJKT != "" && in.DPoPJKT != jkt) {
+		oauthErr(w, 400, "invalid_request", "client_id, scope or dpop_jkt")
+		return
+	}
+	const alphabet = "BCDFGHJKLMNPQRSTVWXZ"
+	raw, _ := jose.B64().DecodeString(jose.RandomID(8))
+	var uc strings.Builder
+	for i, b := range raw[:8] {
+		if i == 4 {
+			uc.WriteByte('-')
+		}
+		uc.WriteByte(alphabet[int(b)%len(alphabet)])
+	}
+	dc := "acog_dvc_" + jose.RandomID(24)
+	s.devices[dc] = &deviceAuth{userCode: uc.String(), jkt: jkt, keyStorage: in.KeyStorage, expires: s.Now().Add(10 * time.Minute)}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"device_code": dc, "user_code": uc.String(),
+		"verification_uri":          s.URL + "/device",
+		"verification_uri_complete": s.URL + "/device?user_code=" + uc.String(),
+		"expires_in":                600, "interval": s.DeviceInterval,
+	})
+}
+
+func (s *Server) deviceToken(w http.ResponseWriter, r *http.Request, f url.Values) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.DevicePolls++
+	jkt, ok := s.verifyDPoP(w, r, s.URL+"/v1/oauth/token")
+	if !ok {
+		return
+	}
+	d := s.devices[f.Get("device_code")]
+	switch {
+	case d == nil || d.used || f.Get("client_id") != "acog-cli":
+		oauthErr(w, 400, "invalid_grant", "")
+	case d.jkt != jkt:
+		oauthErr(w, 400, "invalid_dpop_proof", "not the key the device code was issued to")
+	case !s.Now().Before(d.expires):
+		oauthErr(w, 400, "expired_token", "")
+	case d.denied:
+		oauthErr(w, 400, "access_denied", "")
+	case s.SlowDownNext:
+		s.SlowDownNext = false
+		oauthErr(w, 400, "slow_down", "")
+	case !d.approved:
+		oauthErr(w, 400, "authorization_pending", "")
+	default:
+		d.used = true
+		s.LoginKeyStorage, s.LoginOrg = d.keyStorage, d.org
+		g := &grant{id: "ogr_" + jose.RandomID(6), jkt: jkt}
+		s.grants[g.id] = g
+		rt := s.newRefresh(g)
+		tok, life := s.mint(g.id)
+		s.writeToken(w, tok, life, rt)
+	}
 }
 
 func (s *Server) newRefresh(g *grant) string {

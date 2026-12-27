@@ -5,10 +5,10 @@ package login
 
 import (
 	"context"
+	"errors"
 	"io"
-	"net/http"
-	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,22 +20,42 @@ import (
 	"github.com/Tessarac-LLC/acog-cli/internal/tokens"
 )
 
-// browser follows the authorize redirect to the loopback callback, as a real
-// browser would after the user approves.
-func browser(t *testing.T) func(string) error {
-	return func(u string) error {
-		go func() {
-			resp, err := http.Get(u)
-			if err != nil {
-				t.Errorf("browser: %v", err)
-				return
-			}
-			_, _ = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-		}()
-		return nil
-	}
+const devEmail = "dev@example.com"
+
+// terminal answers prompts one line per read; each answer is computed when
+// the prompt reads it (so a test can type the code that was just emailed).
+type terminal struct {
+	mu      sync.Mutex
+	answers []func() string
+	asked   int
 }
+
+func (t *terminal) Read(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.asked >= len(t.answers) {
+		return 0, io.EOF
+	}
+	line := t.answers[t.asked]() + "\n"
+	t.asked++
+	return copy(p, line), nil
+}
+
+func typed(s string) func() string { return func() string { return s } }
+
+// mailed types the code most recently emailed to addr.
+func mailed(gw *fakegw.Server, addr string) func() string {
+	return func() string { return gw.Mailbox(addr) }
+}
+
+// out is a goroutine-safe output buffer.
+type out struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (o *out) Write(p []byte) (int, error) { o.mu.Lock(); defer o.mu.Unlock(); return o.b.Write(p) }
+func (o *out) String() string              { o.mu.Lock(); defer o.mu.Unlock(); return o.b.String() }
 
 type env struct {
 	gw    *fakegw.Server
@@ -52,17 +72,47 @@ func setup(t *testing.T) *env {
 		dirs: config.Dirs{Config: d + "/cfg", State: d + "/state"}}
 }
 
+func singleOrg() *fakegw.Account {
+	return &fakegw.Account{Memberships: []fakegw.Membership{{OrgID: "org_test", OrgName: "Test", CanUse: true}}}
+}
+
+// emailOpts is a default email sign-in on gw for devEmail (one organisation,
+// no second factor), answering with the emailed code.
+func emailOpts(gw *fakegw.Server, cl *gwclient.Client, st secrets.Store) Options {
+	if fakegw.Get(gw, func(s *fakegw.Server) *fakegw.Account { return s.Accounts[devEmail] }) == nil {
+		gw.AddAccount(devEmail, singleOrg())
+	}
+	return Options{Profile: "p", Client: cl, Store: st, Email: devEmail,
+		In: &terminal{answers: []func() string{mailed(gw, devEmail)}}, Out: io.Discard}
+}
+
+func withLockOpt(o Options, l func(func() error) error) Options { o.Lock = l; return o }
+func withFallbackOpt(o Options, dir string) Options             { o.FallbackDir = dir; return o }
+
 func (e *env) login(t *testing.T) *gwclient.TokenResponse {
 	t.Helper()
-	tok, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store,
-		Resource: e.gw.GatewayURL(), OpenBrowser: browser(t), Timeout: 10 * time.Second})
+	tok, err := Login(context.Background(), emailOpts(e.gw, e.cl, e.store))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return tok
 }
 
-func TestLoginStoresKeyAndRefreshAndRefreshRotates(t *testing.T) {
+// noWait replaces the device-flow sleep; each call runs hook (if any) first.
+func noWait(sleeps *[]time.Duration, hook func()) func(context.Context, time.Duration) error {
+	var mu sync.Mutex
+	return func(ctx context.Context, d time.Duration) error {
+		mu.Lock()
+		*sleeps = append(*sleeps, d)
+		mu.Unlock()
+		if hook != nil {
+			hook()
+		}
+		return ctx.Err()
+	}
+}
+
+func TestEmailLoginStoresKeyAndRefreshAndRefreshRotates(t *testing.T) {
 	e := setup(t)
 	tok := e.login(t)
 	if !strings.HasPrefix(tok.AccessToken, "acog_fat_") {
@@ -75,9 +125,10 @@ func TestLoginStoresKeyAndRefreshAndRefreshRotates(t *testing.T) {
 	if _, err := tokens.LoadDeviceKey(e.store, "p"); err != nil {
 		t.Fatalf("device key not stored: %v", err)
 	}
-	if got := fakegw.Get(e.gw, func(s *fakegw.Server) string { return s.RedeemKeyStorage }); got != "file" {
+	if got := fakegw.Get(e.gw, func(s *fakegw.Server) string { return s.LoginKeyStorage }); got != "file" {
 		t.Fatalf("key_storage %q, want the gateway's value \"file\"", got)
 	}
+	// The refresh only succeeds with the stored key: the grant is bound to it.
 	f := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
 	if _, err := f.Fetch(context.Background()); err != nil {
 		t.Fatal(err)
@@ -85,6 +136,342 @@ func TestLoginStoresKeyAndRefreshAndRefreshRotates(t *testing.T) {
 	rt2, _ := e.store.Get(tokens.RefreshItem("p"))
 	if string(rt2) == string(rt1) {
 		t.Fatal("refresh token was not rotated in storage")
+	}
+}
+
+func TestEmailAskedAndValidated(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, singleOrg())
+	var o out
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Out: &o,
+		In: &terminal{answers: []func() string{typed("not-an-email"), typed(devEmail), typed("12ab"), mailed(e.gw, devEmail)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := o.String()
+	for _, want := range []string{"Email: ", `"not-an-email" is not an email address.`, "a 6-digit sign-in code is on its way (valid 10 minutes)",
+		"Code from the email: ", "The code is the 6 digits in the email."} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output lacks %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(strings.ToLower(text), "opening") || strings.Contains(text, "http") {
+		t.Errorf("email sign-in mentions a browser or URL:\n%s", text)
+	}
+}
+
+func TestWrongCodeThenRight(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, singleOrg())
+	var o out
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &o,
+		In: &terminal{answers: []func() string{typed("000000"), mailed(e.gw, devEmail)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(o.String(), "That code is wrong or has expired.") {
+		t.Fatalf("no wrong-code message:\n%s", o.String())
+	}
+}
+
+// An unknown address gets the same answer as a known one; every code is then
+// refused, and the CLI stops after the gateway's attempt limit.
+func TestUnknownEmailIndistinguishableAndAttemptsCapped(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, singleOrg())
+	var known, unknown out
+	_, _ = Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &known})
+	var ans []func() string
+	for i := 0; i < 8; i++ {
+		ans = append(ans, typed("123456"))
+	}
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: "nobody@example.com",
+		Out: &unknown, In: &terminal{answers: ans}})
+	if err == nil || !strings.Contains(err.Error(), "too many wrong codes") {
+		t.Fatalf("want too many wrong codes, got %v", err)
+	}
+	if strings.Count(unknown.String(), "Code from the email: ") != maxCodeTries {
+		t.Fatalf("asked %d times, want %d", strings.Count(unknown.String(), "Code from the email: "), maxCodeTries)
+	}
+	first := func(s string) string { return strings.SplitN(s, "\n", 2)[0] }
+	if strings.ReplaceAll(first(known.String()), devEmail, "X") != strings.ReplaceAll(first(unknown.String()), "nobody@example.com", "X") {
+		t.Fatalf("known and unknown addresses are told different things:\n%q\n%q", first(known.String()), first(unknown.String()))
+	}
+	if _, err := e.store.Get(tokens.RefreshItem("p")); err == nil {
+		t.Fatal("a refused sign-in stored a refresh token")
+	}
+}
+
+func TestSecondFactorAsked(t *testing.T) {
+	e := setup(t)
+	a := singleOrg()
+	a.TOTP = "246810"
+	e.gw.AddAccount(devEmail, a)
+	var o out
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &o,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail), typed("111111"), typed("246 810")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := o.String()
+	if strings.Count(text, "Code from your authenticator app: ") != 2 || !strings.Contains(text, "That authenticator code was not accepted.") {
+		t.Fatalf("second factor not handled:\n%s", text)
+	}
+}
+
+func TestSecondFactorAttemptsCapped(t *testing.T) {
+	e := setup(t)
+	a := singleOrg()
+	a.TOTP = "246810"
+	e.gw.AddAccount(devEmail, a)
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: io.Discard,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail), typed("111111"), typed("222222"), typed("333333"), typed("444444")}}})
+	if err == nil || !strings.Contains(err.Error(), "too many wrong authenticator codes") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func threeOrgs() *fakegw.Account {
+	return &fakegw.Account{Memberships: []fakegw.Membership{
+		{OrgID: "org_a", OrgName: "Alpha", CanUse: true},
+		{OrgID: "org_b", OrgName: "Beta", CanUse: true},
+		{OrgID: "org_c", OrgName: "Gamma", CanUse: false, Reason: "gateway access not enabled"},
+	}}
+}
+
+func TestOrganisationChosen(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, threeOrgs())
+	var o out
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &o,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail), typed("3"), typed("2")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fakegw.Get(e.gw, func(s *fakegw.Server) string { return s.LoginOrg }); got != "org_b" {
+		t.Fatalf("signed in to %q, want org_b", got)
+	}
+	text := o.String()
+	for _, want := range []string{"1. Alpha (org_a)", "2. Beta (org_b)", "Gamma (org_c): gateway access not enabled", "Type a number from the list."} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output lacks %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestOrganisationGivenUpFront(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, threeOrgs())
+	var o out
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, OrgID: "org_a", Out: &o,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail)}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fakegw.Get(e.gw, func(s *fakegw.Server) string { return s.LoginOrg }); got != "org_a" || strings.Contains(o.String(), "Organisation [") {
+		t.Fatalf("org %q; output:\n%s", got, o.String())
+	}
+}
+
+func TestOrganisationGivenButNotUsable(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, threeOrgs())
+	var o out
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, OrgID: "org_c", Out: &o,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail), typed("org_a")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(o.String(), "Organisation org_c is not one you can sign in to here.") {
+		t.Fatalf("output:\n%s", o.String())
+	}
+}
+
+func TestNoUsableOrganisation(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, &fakegw.Account{Memberships: []fakegw.Membership{{OrgID: "org_c", OrgName: "Gamma\x1b[31m", Reason: "gateway access not enabled"}}})
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: io.Discard,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail)}}})
+	if err == nil || !strings.Contains(err.Error(), "none of your organisations allows gateway access: Gamma") ||
+		!strings.Contains(err.Error(), "gateway access not enabled") {
+		t.Fatalf("got %v", err)
+	}
+	if strings.ContainsRune(err.Error(), 0x1b) {
+		t.Fatal("server text printed with a terminal escape")
+	}
+}
+
+func TestNoAnswerFailsClearly(t *testing.T) {
+	e := setup(t)
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Out: io.Discard})
+	if !errors.Is(err, ErrNoInput) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestStartRateLimited(t *testing.T) {
+	e := setup(t)
+	e.gw.Set(func(s *fakegw.Server) { s.LoginRateLimited = true })
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: io.Discard})
+	if err == nil || !strings.Contains(err.Error(), "could not start sign-in: gateway answered 429") || !strings.Contains(err.Error(), "retry after 30s") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestEmailLoginWithDPoPNonce(t *testing.T) {
+	e := setup(t)
+	e.gw.Set(func(s *fakegw.Server) { s.RequireNonce = true })
+	e.login(t)
+}
+
+// SSO organisations cannot sign in with an email code: the CLI switches to
+// the device flow with the same device key, and never opens a browser.
+func TestSSOSwitchesToDeviceFlow(t *testing.T) {
+	e := setup(t)
+	a := singleOrg()
+	a.SSO = true
+	e.gw.AddAccount(devEmail, a)
+	var o out
+	var sleeps []time.Duration
+	opts := Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &o,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail)}}}
+	opts.sleep = noWait(&sleeps, func() { e.gw.ApproveDevice(e.gw.LastUserCode(), "org_test") })
+	if _, err := Login(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	text := o.String()
+	for _, want := range []string{"signs in through its SSO provider. Continuing with device sign-in.", e.gw.GatewayURL() + "/device",
+		"and enter the code:  " + e.gw.LastUserCode(), "Only approve this code on the page if you started this sign-in yourself."} {
+		if !strings.Contains(text, want) {
+			t.Errorf("output lacks %q:\n%s", want, text)
+		}
+	}
+	f := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatalf("refresh after SSO sign-in: %v", err)
+	}
+}
+
+func deviceOpts(e *env, o io.Writer) Options {
+	return Options{Profile: "p", Client: e.cl, Store: e.store, Device: true, Out: o}
+}
+
+func TestDeviceFlowApprovedAfterPending(t *testing.T) {
+	e := setup(t)
+	e.gw.Set(func(s *fakegw.Server) { s.DeviceInterval = 2 })
+	var sleeps []time.Duration
+	polls := 0
+	o := deviceOpts(e, io.Discard)
+	o.sleep = noWait(&sleeps, func() {
+		polls++
+		if polls == 3 {
+			e.gw.ApproveDevice(e.gw.LastUserCode(), "org_test")
+		}
+	})
+	if _, err := Login(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if got := fakegw.Get(e.gw, func(s *fakegw.Server) int { return s.DevicePolls }); got != 3 {
+		t.Fatalf("polled %d times, want 3", got)
+	}
+	for _, d := range sleeps {
+		if d != 2*time.Second {
+			t.Fatalf("did not wait the announced interval: %v", sleeps)
+		}
+	}
+	if got := e.gw.DeviceKeyStorage(); got != "file" {
+		t.Fatalf("device key_storage %q", got)
+	}
+	f := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatalf("refresh after device sign-in: %v", err)
+	}
+}
+
+func TestDeviceFlowSlowDownWidensInterval(t *testing.T) {
+	e := setup(t)
+	e.gw.Set(func(s *fakegw.Server) { s.SlowDownNext = true })
+	var sleeps []time.Duration
+	polls := 0
+	o := deviceOpts(e, io.Discard)
+	o.sleep = noWait(&sleeps, func() {
+		polls++
+		if polls == 2 {
+			e.gw.ApproveDevice(e.gw.LastUserCode(), "org_test")
+		}
+	})
+	if _, err := Login(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if len(sleeps) != 2 || sleeps[0] != 5*time.Second || sleeps[1] != 10*time.Second {
+		t.Fatalf("want 5s (default) then 10s after slow_down, got %v", sleeps)
+	}
+}
+
+func TestDeviceFlowDeniedAndExpired(t *testing.T) {
+	for name, act := range map[string]func(*fakegw.Server){
+		"the sign-in was denied on the approval page":                     func(g *fakegw.Server) { g.DenyDevice(g.LastUserCode()) },
+		"the code expired before it was approved: run `acog login` again": func(g *fakegw.Server) { g.ExpireDevices() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := setup(t)
+			var sleeps []time.Duration
+			o := deviceOpts(e, io.Discard)
+			o.sleep = noWait(&sleeps, func() { act(e.gw) })
+			_, err := Login(context.Background(), o)
+			if err == nil || err.Error() != name {
+				t.Fatalf("got %v", err)
+			}
+			if _, err := e.store.Get(tokens.RefreshItem("p")); err == nil {
+				t.Fatal("refused sign-in stored a refresh token")
+			}
+		})
+	}
+}
+
+func TestDeviceFlowCancelled(t *testing.T) {
+	e := setup(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	var sleeps []time.Duration
+	o := deviceOpts(e, io.Discard)
+	o.sleep = noWait(&sleeps, cancel)
+	if _, err := Login(ctx, o); !errors.Is(err, context.Canceled) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// The device code is bound to the key that started the flow: another key
+// cannot redeem an approved code.
+func TestDeviceCodeBoundToKey(t *testing.T) {
+	e := setup(t)
+	k1, _ := jose.GenerateKey()
+	k2, _ := jose.GenerateKey()
+	a, err := e.cl.StartDeviceLogin(context.Background(), gwclient.NewDPoP(k1), "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.gw.ApproveDevice(a.UserCode, "org_test")
+	if _, err := e.cl.PollDeviceLogin(context.Background(), gwclient.NewDPoP(k2), a.DeviceCode); !gwclient.IsCode(err, "invalid_dpop_proof") {
+		t.Fatalf("another key redeemed the device code: %v", err)
+	}
+	if _, err := e.cl.PollDeviceLogin(context.Background(), gwclient.NewDPoP(k1), a.DeviceCode); err != nil {
+		t.Fatalf("the starting key could not redeem: %v", err)
+	}
+}
+
+func TestDeviceFlowOutputNeverOpensABrowser(t *testing.T) {
+	e := setup(t)
+	var o out
+	var sleeps []time.Duration
+	opts := deviceOpts(e, &o)
+	opts.sleep = noWait(&sleeps, func() { e.gw.ApproveDevice(e.gw.LastUserCode(), "org_test") })
+	if _, err := Login(context.Background(), opts); err != nil {
+		t.Fatal(err)
+	}
+	text := o.String()
+	if strings.Contains(strings.ToLower(text), "opening") || !strings.Contains(text, "on any device (a phone is fine)") ||
+		!strings.Contains(text, "?user_code=") {
+		t.Fatalf("output:\n%s", text)
 	}
 }
 
@@ -142,71 +529,6 @@ func TestScenario20_StolenPreviousRefreshToken(t *testing.T) {
 	}
 }
 
-func TestCallbackRefusesForgedStateAndForeignHost(t *testing.T) {
-	e := setup(t)
-	var authURL string
-	got := make(chan string, 1)
-	done := make(chan error, 1)
-	go func() {
-		_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store,
-			Resource: e.gw.GatewayURL(), Timeout: 5 * time.Second,
-			OpenBrowser: func(u string) error { got <- u; return nil }})
-		done <- err
-	}()
-	authURL = <-got
-	u, _ := url.Parse(authURL)
-	redirect := u.Query().Get("redirect_uri")
-	// forged state
-	resp, err := http.Get(redirect + "?code=x&state=forged")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 400 {
-		t.Fatalf("forged state answered %d", resp.StatusCode)
-	}
-	// right state, but a DNS-rebound Host
-	req, _ := http.NewRequest("GET", redirect+"?code=x&state="+u.Query().Get("state"), nil)
-	req.Host = "evil.example:" + strings.Split(strings.TrimPrefix(redirect, "http://127.0.0.1:"), "/")[0]
-	resp, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 404 {
-		t.Fatalf("foreign Host answered %d", resp.StatusCode)
-	}
-	// the genuine browser still completes the flow
-	browser(t)(authURL)
-	if err := <-done; err != nil {
-		t.Fatalf("genuine sign-in failed after forged attempts: %v", err)
-	}
-}
-
-func TestDeniedConsent(t *testing.T) {
-	e := setup(t)
-	done := make(chan error, 1)
-	got := make(chan string, 1)
-	go func() {
-		_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store,
-			Resource: e.gw.GatewayURL(), Timeout: 5 * time.Second,
-			OpenBrowser: func(u string) error { got <- u; return nil }})
-		done <- err
-	}()
-	u, _ := url.Parse(<-got)
-	resp, err := http.Get(u.Query().Get("redirect_uri") + "?error=access_denied&state=" + u.Query().Get("state"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if err := <-done; err == nil || !strings.Contains(err.Error(), "access_denied") {
-		t.Fatalf("denied consent: %v", err)
-	}
-	if _, err := e.store.Get(tokens.RefreshItem("p")); err == nil {
-		t.Fatal("denied consent stored a refresh token")
-	}
-}
-
 func TestLogoutRevokesAndDeletes(t *testing.T) {
 	e := setup(t)
 	e.login(t)
@@ -242,37 +564,5 @@ func TestReLoginRevokesPreviousGrant(t *testing.T) {
 	}
 	if revoked != 1 {
 		t.Fatalf("want the replaced grant revoked, got %d revoked of %d", revoked, len(e.gw.GrantIDs()))
-	}
-}
-
-func TestDeniedConsentDescriptionSanitized(t *testing.T) {
-	e := setup(t)
-	done := make(chan error, 1)
-	got := make(chan string, 1)
-	go func() {
-		_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store,
-			Resource: e.gw.GatewayURL(), Timeout: 5 * time.Second,
-			OpenBrowser: func(u string) error { got <- u; return nil }})
-		done <- err
-	}()
-	u, _ := url.Parse(<-got)
-	resp, err := http.Get(u.Query().Get("redirect_uri") + "?error=access_denied&state=" + u.Query().Get("state") +
-		"&error_description=" + url.QueryEscape("no\x1b[2Jway"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if err := <-done; err == nil || strings.ContainsRune(err.Error(), 0x1b) {
-		t.Fatalf("escape sequence reached the error: %q", err)
-	}
-}
-
-// The authorization code is opaque: whatever the gateway returns (here with
-// "_", "-" and characters that need URL escaping) goes back verbatim.
-func TestAuthorizationCodeIsOpaque(t *testing.T) {
-	e := setup(t)
-	e.gw.Set(func(s *fakegw.Server) { s.CodeSuffix = "+/=%&?# " })
-	if tok := e.login(t); !strings.HasPrefix(tok.AccessToken, "acog_fat_") {
-		t.Fatal("no token")
 	}
 }

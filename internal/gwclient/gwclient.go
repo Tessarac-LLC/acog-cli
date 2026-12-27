@@ -269,48 +269,48 @@ func (d *DPoP) observe(resp *http.Response) {
 	}
 }
 
-// postDPoP posts a form with a DPoP proof, retrying once if the server asks
-// for a nonce (RFC 9449 §8).
+// postDPoP posts a form with a DPoP proof (see sendDPoP).
 func (c *Client) postDPoP(ctx context.Context, d *DPoP, path string, form url.Values) (*http.Response, []byte, error) {
+	return c.sendDPoP(ctx, d, path, "application/x-www-form-urlencoded", []byte(form.Encode()))
+}
+
+// postDPoPJSON posts a JSON body with a DPoP proof (see sendDPoP).
+func (c *Client) postDPoPJSON(ctx context.Context, d *DPoP, path string, in any) (*http.Response, []byte, error) {
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c.sendDPoP(ctx, d, path, "application/json", b)
+}
+
+// sendDPoP posts body with a DPoP proof, retrying once if the server asks for
+// a nonce (RFC 9449 §8).
+func (c *Client) sendDPoP(ctx context.Context, d *DPoP, path, contentType string, body []byte) (*http.Response, []byte, error) {
 	target := c.url(path)
 	for attempt := 0; ; attempt++ {
 		proof, err := d.Proof(http.MethodPost, target)
 		if err != nil {
 			return nil, nil, err
 		}
-		req, _ := http.NewRequest(http.MethodPost, target, strings.NewReader(form.Encode()))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req, _ := http.NewRequest(http.MethodPost, target, bytes.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
 		req.Header.Set("DPoP", proof)
-		resp, body, err := c.do(ctx, req)
+		resp, rbody, err := c.do(ctx, req)
 		if err != nil {
 			return nil, nil, err
 		}
 		d.observe(resp)
 		if attempt == 0 && (resp.StatusCode == 400 || resp.StatusCode == 401) &&
-			resp.Header.Get("DPoP-Nonce") != "" && errorFrom(resp, body).Code == "use_dpop_nonce" {
+			resp.Header.Get("DPoP-Nonce") != "" && errorFrom(resp, rbody).Code == "use_dpop_nonce" {
 			continue
 		}
-		return resp, body, nil
+		return resp, rbody, nil
 	}
 }
 
-// RedeemCode redeems an authorization code.
-func (c *Client) RedeemCode(ctx context.Context, d *DPoP, code, redirectURI, verifier, resource, keyStorage string) (*TokenResponse, error) {
-	form := url.Values{
-		"grant_type":    {"authorization_code"},
-		"code":          {code},
-		"redirect_uri":  {redirectURI},
-		"client_id":     {ClientID},
-		"code_verifier": {verifier},
-		"resource":      {resource},
-	}
-	if keyStorage != "" {
-		form.Set("key_storage", keyStorage)
-	}
-	resp, body, err := c.postDPoP(ctx, d, "/v1/oauth/token", form)
-	if err != nil {
-		return nil, err
-	}
+// signinToken validates a sign-in token response: an access token and a
+// refresh token for the new grant.
+func signinToken(resp *http.Response, body []byte) (*TokenResponse, error) {
 	t, err := parseToken(resp, body)
 	if err != nil {
 		return nil, err
@@ -319,6 +319,148 @@ func (c *Client) RedeemCode(ctx context.Context, d *DPoP, code, redirectURI, ver
 		return nil, errors.New("gateway sign-in response has no refresh token")
 	}
 	return t, nil
+}
+
+// LoginStart is the answer to POST /v1/federation/login/email. The gateway
+// answers the same way whether or not the address has an account.
+type LoginStart struct {
+	LoginID   string `json:"login_id"`
+	ExpiresIn int64  `json:"expires_in"`
+}
+
+// StartEmailLogin asks the gateway to email a sign-in code.
+func (c *Client) StartEmailLogin(ctx context.Context, email string) (*LoginStart, error) {
+	resp, body, err := c.postJSON(ctx, "/v1/federation/login/email", map[string]string{"email": email})
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, errorFrom(resp, body)
+	}
+	var out LoginStart
+	if json.Unmarshal(body, &out) != nil || out.LoginID == "" || len(out.LoginID) > 512 {
+		return nil, errors.New("gateway sign-in answer has no login id")
+	}
+	return &out, nil
+}
+
+// Membership is one organisation the signing-in user belongs to.
+type Membership struct {
+	OrgID   string `json:"org_id"`
+	OrgName string `json:"org_name"`
+	CanUse  bool   `json:"can_use"`
+	Reason  string `json:"reason"`
+}
+
+// VerifyRequest is the body of POST /v1/federation/login/email/verify.
+type VerifyRequest struct {
+	LoginID    string `json:"login_id"`
+	Code       string `json:"code"`
+	TOTPCode   string `json:"totp_code,omitempty"`
+	OrgID      string `json:"org_id,omitempty"`
+	KeyStorage string `json:"key_storage,omitempty"`
+}
+
+// LoginRefusal is a verify answer that asks for more (mfa_required,
+// org_selection_required, sso_required) or refuses (invalid_grant, …).
+type LoginRefusal struct {
+	Err         *Error
+	Memberships []Membership
+}
+
+func (e *LoginRefusal) Error() string { return e.Err.Error() }
+func (e *LoginRefusal) Unwrap() error { return e.Err }
+
+// VerifyEmailLogin submits the emailed code (and a TOTP code or organisation
+// when the gateway asked for one), bound to the device key by DPoP.
+func (c *Client) VerifyEmailLogin(ctx context.Context, d *DPoP, in VerifyRequest) (*TokenResponse, error) {
+	resp, body, err := c.postDPoPJSON(ctx, d, "/v1/federation/login/email/verify", in)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusOK {
+		return signinToken(resp, body)
+	}
+	r := &LoginRefusal{Err: errorFrom(resp, body)}
+	var m struct {
+		Memberships []Membership `json:"memberships"`
+	}
+	if json.Unmarshal(body, &m) == nil && len(m.Memberships) <= 200 {
+		for _, x := range m.Memberships {
+			x.OrgID, x.OrgName, x.Reason = Clean(x.OrgID), Clean(x.OrgName), Clean(x.Reason)
+			r.Memberships = append(r.Memberships, x)
+		}
+	}
+	return nil, r
+}
+
+// DeviceGrant is the device authorization grant type (RFC 8628).
+const DeviceGrant = "urn:ietf:params:oauth:grant-type:device_code"
+
+// DeviceAuth is an RFC 8628 device authorization response.
+type DeviceAuth struct {
+	DeviceCode              string `json:"device_code"`
+	UserCode                string `json:"user_code"`
+	VerificationURI         string `json:"verification_uri"`
+	VerificationURIComplete string `json:"verification_uri_complete"`
+	ExpiresIn               int64  `json:"expires_in"`
+	Interval                int64  `json:"interval"`
+}
+
+// StartDeviceLogin begins a device sign-in bound to the device key.
+func (c *Client) StartDeviceLogin(ctx context.Context, d *DPoP, keyStorage string) (*DeviceAuth, error) {
+	in := map[string]string{"client_id": ClientID, "scope": "gateway:proxy", "dpop_jkt": d.Thumbprint()}
+	if keyStorage != "" {
+		in["key_storage"] = keyStorage
+	}
+	resp, body, err := c.postDPoPJSON(ctx, d, "/v1/federation/device/authorize", in)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, errorFrom(resp, body)
+	}
+	var a DeviceAuth
+	if json.Unmarshal(body, &a) != nil || a.DeviceCode == "" || len(a.DeviceCode) > 512 ||
+		a.UserCode == "" || len(a.UserCode) > 32 || a.ExpiresIn <= 0 || a.ExpiresIn > 3600 || a.Interval < 0 || a.Interval > 60 {
+		return nil, errors.New("gateway device sign-in answer is incomplete")
+	}
+	if !httpsOrLoopback(a.VerificationURI) {
+		return nil, errors.New("gateway device sign-in answer has no usable verification URL")
+	}
+	if a.VerificationURIComplete != "" && !httpsOrLoopback(a.VerificationURIComplete) {
+		a.VerificationURIComplete = ""
+	}
+	a.UserCode = Clean(a.UserCode)
+	return &a, nil
+}
+
+// PollDeviceLogin asks once whether the device sign-in was approved. Pending
+// answers come back as *Error with Code authorization_pending or slow_down.
+func (c *Client) PollDeviceLogin(ctx context.Context, d *DPoP, deviceCode string) (*TokenResponse, error) {
+	resp, body, err := c.postDPoP(ctx, d, "/v1/oauth/token", url.Values{
+		"grant_type":  {DeviceGrant},
+		"device_code": {deviceCode},
+		"client_id":   {ClientID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return signinToken(resp, body)
+}
+
+// httpsOrLoopback accepts the URLs a user may be told to open: https, or http
+// on a loopback host (tests, local development).
+func httpsOrLoopback(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.User != nil || len(raw) > 2048 {
+		return false
+	}
+	if u.Scheme == "https" {
+		return true
+	}
+	h := u.Hostname()
+	return u.Scheme == "http" && (h == "127.0.0.1" || h == "localhost" || h == "::1")
 }
 
 // Refresh rotates a refresh token. A 200 answer whose access token fails

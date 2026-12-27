@@ -95,11 +95,21 @@ func (a *App) configureCmd() *cobra.Command {
 }
 
 func (a *App) loginCmd() *cobra.Command {
-	var noBrowser bool
+	var email string
+	var device bool
 	c := &cobra.Command{
 		Use:   "login",
-		Short: "Sign in with your browser (developer laptops)",
-		Args:  cobra.NoArgs,
+		Short: "Sign in from the terminal (email code; SSO organisations approve on any device)",
+		Long: `Sign in from the terminal. Nothing opens a browser on this machine.
+
+By default acog asks for your email address, then for the 6-digit code the
+gateway emails you, then for your authenticator code if your account has a
+second factor, and lets you pick an organisation if you belong to more than one.
+
+If your organisation signs in through SSO, or with --device, acog prints a
+short URL and a code instead: open the URL on any device (a phone is fine),
+sign in there, and approve the code. This also works on a headless machine.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			name, p, err := a.load()
 			if err != nil {
@@ -110,12 +120,9 @@ func (a *App) loginCmd() *cobra.Command {
 				return err
 			}
 			opts := login.Options{Profile: name, Client: gwclient.New(p.GatewayURL, a.userAgent()), Store: st,
-				Resource: p.GatewayURL, Out: a.Stderr,
+				Email: email, OrgID: p.OrgID, Device: device, In: a.Stdin, Out: a.Stderr,
 				FallbackDir: tokens.SigninFallbackDir(a.Dirs.Config),
 				Lock:        func(f func() error) error { return a.withProfileLockWait(cmd.Context(), name, 30*time.Second, f) }}
-			if !noBrowser {
-				opts.OpenBrowser = a.OpenBrowser
-			}
 			t, err := login.Login(cmd.Context(), opts)
 			if err != nil {
 				return err
@@ -131,7 +138,8 @@ func (a *App) loginCmd() *cobra.Command {
 			return nil
 		},
 	}
-	c.Flags().BoolVar(&noBrowser, "no-browser", false, "print the sign-in URL instead of opening a browser")
+	c.Flags().StringVar(&email, "email", "", "your account's email address (else asked)")
+	c.Flags().BoolVar(&device, "device", false, "approve the sign-in on another device instead of typing an email code")
 	return c
 }
 

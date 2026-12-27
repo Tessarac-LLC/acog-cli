@@ -1,25 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Tessarac
 
-// Package login implements developer sign-in: OAuth 2.1
-// authorization code + PKCE with a loopback redirect (RFC 8252), the code bound
-// to a DPoP device key (RFC 9449 §10), first-party client "acog-cli".
+// Package login implements developer sign-in from the terminal. Nothing opens
+// a browser on this machine:
+//
+//   - by default the user types their email, the code the identity provider
+//     emails them, a TOTP code if their account has a second factor, and picks
+//     an organisation if they belong to more than one;
+//   - organisations that enforce SSO, and `acog login --device`, use the
+//     RFC 8628 device authorization grant: the CLI prints a URL and a short
+//     code, and the user approves on any device.
+//
+// Either way the grant is bound to a fresh DPoP device key (RFC 9449) and the
+// result is a refresh token for first-party client "acog-cli".
 package login
 
 import (
+	"bufio"
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
-	"html"
 	"io"
-	"net"
-	"net/http"
-	"net/url"
-	"os/exec"
-	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
@@ -33,21 +37,33 @@ type Options struct {
 	Profile string
 	Client  *gwclient.Client
 	Store   secrets.Store
-	// Resource is the protected resource (https://<host>/gateway).
-	Resource string
-	// OpenBrowser opens the authorization URL; nil means print only.
-	OpenBrowser func(string) error
-	Out         io.Writer
-	Timeout     time.Duration
+	// Email is the account's address; empty means ask.
+	Email string
+	// OrgID picks the organisation up front; empty means ask if there is a choice.
+	OrgID string
+	// Device skips the email code and uses the device flow.
+	Device bool
+	// In is where answers are read (the terminal); Out is where questions and
+	// progress are written (stderr). Nothing secret is ever written to Out.
+	In  io.Reader
+	Out io.Writer
 	// FallbackDir is the sign-in fallback directory (tokens.SigninFallbackDir):
 	// the replaced grant is revoked with the live token found there, and the
 	// old files are deleted.
 	FallbackDir string
 	// Lock runs f holding the profile lock, so storing the new sign-in never
-	// interleaves with a refresher (one refresher per profile).
-	// nil runs f directly (tests that do not exercise the race).
+	// interleaves with a refresher (one refresher per profile). nil runs f
+	// directly (tests that do not exercise the race).
 	Lock func(f func() error) error
+	// sleep waits between device-flow polls; tests replace it.
+	sleep func(context.Context, time.Duration) error
 }
+
+// Attempt limits: the gateway allows 5 wrong codes per login.
+const (
+	maxCodeTries = 5
+	maxTOTPTries = 3
+)
 
 func withLock(lock func(func() error) error, f func() error) error {
 	if lock == nil {
@@ -56,128 +72,317 @@ func withLock(lock func(func() error) error, f func() error) error {
 	return lock(f)
 }
 
-type result struct {
-	code string
-	err  error
+// ErrNoInput is returned when a question gets no answer (stdin closed).
+var ErrNoInput = errors.New("no answer on standard input: run `acog login` in a terminal, or pass --email and type the code when asked (or use --device)")
+
+type prompter struct {
+	r   *bufio.Reader
+	out io.Writer
 }
 
-// Login runs the flow and stores the device key and refresh token.
+// ask writes the question and reads one line. The answer is trimmed.
+func (p *prompter) ask(q string) (string, error) {
+	if p.out != nil {
+		fmt.Fprint(p.out, q)
+	}
+	line, err := p.r.ReadString('\n')
+	line = strings.TrimSpace(line)
+	if err != nil && (line == "" || !errors.Is(err, io.EOF)) {
+		if errors.Is(err, io.EOF) {
+			return "", ErrNoInput
+		}
+		return "", err
+	}
+	return line, nil
+}
+
+func (o *Options) say(format string, args ...any) {
+	if o.Out != nil {
+		fmt.Fprintf(o.Out, format, args...)
+	}
+}
+
+// digits keeps a typed code's digits ("123 456" and "123-456" are accepted).
+func digits(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			b.WriteRune(r)
+		} else if r != ' ' && r != '-' {
+			return ""
+		}
+	}
+	return b.String()
+}
+
+func validEmail(s string) bool {
+	at := strings.LastIndexByte(s, '@')
+	return at > 0 && at < len(s)-1 && len(s) <= 320 && !strings.ContainsAny(s, " \t\r\n<>")
+}
+
+// Login signs in and stores the device key and refresh token.
 func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
-	if o.Timeout == 0 {
-		o.Timeout = 5 * time.Minute
+	if o.sleep == nil {
+		o.sleep = sleepCtx
 	}
 	key, err := jose.GenerateKey()
 	if err != nil {
 		return nil, err
 	}
 	dpop := gwclient.NewDPoP(key)
-	verifier := jose.RandomID(32)
-	sum := sha256.Sum256([]byte(verifier))
-	challenge := jose.B64().EncodeToString(sum[:])
-	state := jose.RandomID(32)
+	p := &prompter{r: bufio.NewReader(orEmpty(o.In)), out: o.Out}
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, fmt.Errorf("open loopback listener: %w", err)
+	var t *gwclient.TokenResponse
+	if o.Device {
+		t, err = deviceLogin(ctx, &o, dpop)
+	} else {
+		t, err = emailLogin(ctx, &o, p, dpop)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	redirectURI := "http://127.0.0.1:" + strconv.Itoa(port) + "/callback"
-	hostOK := "127.0.0.1:" + strconv.Itoa(port)
-
-	done := make(chan result, 1)
-	srv := &http.Server{
-		ReadHeaderTimeout: 10 * time.Second,
-		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Cache-Control", "no-store")
-			w.Header().Set("Referrer-Policy", "no-referrer")
-			// Only the browser's redirect is accepted: GET /callback on the exact
-			// loopback host (a DNS-rebound name would carry another Host).
-			if r.Method != http.MethodGet || r.URL.Path != "/callback" || r.Host != hostOK {
-				http.Error(w, "not found", http.StatusNotFound)
-				return
-			}
-			q := r.URL.Query()
-			if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) != 1 {
-				http.Error(w, "state mismatch: start again with `acog login`", http.StatusBadRequest)
-				return
-			}
-			var res result
-			if e := q.Get("error"); e != "" {
-				msg := gwclient.Clean(q.Get("error_description"))
-				if msg == "" {
-					msg = gwclient.Clean(e)
-				}
-				res.err = fmt.Errorf("sign-in was not completed: %s", msg)
-			} else if c := q.Get("code"); c != "" {
-				res.code = c
-			} else {
-				res.err = errors.New("the redirect carried no authorization code")
-			}
-			msg := "Signed in. You can close this window and return to the terminal."
-			if res.err != nil {
-				msg = "Sign-in did not complete: " + res.err.Error()
-			}
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Content-Security-Policy", "default-src 'none'")
-			_, _ = io.WriteString(w, "<!doctype html><title>acog</title><p>"+html.EscapeString(msg)+"</p>")
-			select {
-			case done <- res:
-			default:
-			}
-		}),
-	}
-	go func() { _ = srv.Serve(ln) }()
-	defer func() {
-		sctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		_ = srv.Shutdown(sctx)
-		cancel()
-	}()
-
-	authURL := o.Client.Base + "/v1/federation/authorize?" + url.Values{
-		"response_type":         {"code"},
-		"client_id":             {gwclient.ClientID},
-		"redirect_uri":          {redirectURI},
-		"code_challenge":        {challenge},
-		"code_challenge_method": {"S256"},
-		"state":                 {state},
-		"scope":                 {"gateway:proxy"},
-		"resource":              {o.Resource},
-		"dpop_jkt":              {dpop.Thumbprint()},
-	}.Encode()
-	if o.Out != nil {
-		if o.OpenBrowser != nil {
-			fmt.Fprintf(o.Out, "Opening your browser to sign in. If it does not open, visit:\n\n  %s\n\n", authURL)
-		} else {
-			// The redirect goes to this computer's loopback, so the URL must be opened here.
-			fmt.Fprintf(o.Out, "To sign in, open this URL in a browser on this computer:\n\n  %s\n\n", authURL)
-		}
-	}
-	if o.OpenBrowser != nil {
-		if err := o.OpenBrowser(authURL); err != nil && o.Out != nil {
-			fmt.Fprintf(o.Out, "(could not open a browser: %v)\n", err)
-		}
-	}
-
-	var res result
-	select {
-	case res = <-done:
-	case <-time.After(o.Timeout):
-		return nil, errors.New("timed out waiting for the browser sign-in")
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if res.err != nil {
-		return nil, res.err
-	}
-
-	t, err := o.Client.RedeemCode(ctx, dpop, res.code, redirectURI, verifier, o.Resource, o.Store.Kind())
 	if err != nil {
 		return nil, err
 	}
+	if err := storeSignin(ctx, &o, key, dpop, t); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
 
+func orEmpty(r io.Reader) io.Reader {
+	if r == nil {
+		return strings.NewReader("")
+	}
+	return r
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	tm := time.NewTimer(d)
+	defer tm.Stop()
+	select {
+	case <-tm.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPoP) (*gwclient.TokenResponse, error) {
+	email := strings.TrimSpace(o.Email)
+	for tries := 0; !validEmail(email); tries++ {
+		if email != "" {
+			o.say("%q is not an email address.\n", gwclient.Clean(email))
+		}
+		if tries == 3 {
+			return nil, errors.New("no valid email address given")
+		}
+		var err error
+		if email, err = p.ask("Email: "); err != nil {
+			return nil, err
+		}
+	}
+	start, err := o.Client.StartEmailLogin(ctx, email)
+	if err != nil {
+		return nil, fmt.Errorf("could not start sign-in: %w", err)
+	}
+	mins := (start.ExpiresIn + 59) / 60
+	if mins <= 0 {
+		mins = 10
+	}
+	o.say("If %s has an ACOG account, a 6-digit sign-in code is on its way (valid %d minutes).\n", email, mins)
+
+	req := gwclient.VerifyRequest{LoginID: start.LoginID, OrgID: o.OrgID, KeyStorage: o.Store.Kind()}
+	codeTries, totpTries := 0, 0
+	askCode := func() error {
+		for {
+			if codeTries == maxCodeTries {
+				return errors.New("too many wrong codes: run `acog login` again for a new code")
+			}
+			codeTries++
+			a, err := p.ask("Code from the email: ")
+			if err != nil {
+				return err
+			}
+			if c := digits(a); len(c) >= 6 && len(c) <= 10 {
+				req.Code = c
+				return nil
+			}
+			o.say("The code is the 6 digits in the email.\n")
+		}
+	}
+	askTOTP := func() error {
+		for {
+			if totpTries == maxTOTPTries {
+				return errors.New("too many wrong authenticator codes: run `acog login` again")
+			}
+			totpTries++
+			a, err := p.ask("Code from your authenticator app: ")
+			if err != nil {
+				return err
+			}
+			if c := digits(a); len(c) == 6 || len(c) == 8 {
+				req.TOTPCode = c
+				return nil
+			}
+			o.say("The authenticator code is 6 digits.\n")
+		}
+	}
+	if err := askCode(); err != nil {
+		return nil, err
+	}
+	for {
+		t, err := o.Client.VerifyEmailLogin(ctx, dpop, req)
+		if err == nil {
+			return t, nil
+		}
+		var lr *gwclient.LoginRefusal
+		if !errors.As(err, &lr) {
+			return nil, fmt.Errorf("sign-in failed: %w", err)
+		}
+		switch lr.Err.Code {
+		case "mfa_required":
+			if req.TOTPCode != "" {
+				o.say("That authenticator code was not accepted.\n")
+			}
+			if err := askTOTP(); err != nil {
+				return nil, err
+			}
+		case "org_selection_required":
+			org, err := chooseOrg(o, p, lr.Memberships, req.OrgID)
+			if err != nil {
+				return nil, err
+			}
+			req.OrgID = org
+		case "sso_required":
+			o.say("Your organisation signs in through its SSO provider. Continuing with device sign-in.\n")
+			return deviceLogin(ctx, o, dpop)
+		case "invalid_grant":
+			if req.TOTPCode != "" {
+				// The email code was already accepted with this login once the
+				// gateway asked for a second factor; a refusal now is the TOTP.
+				o.say("That authenticator code was not accepted.\n")
+				req.TOTPCode = ""
+				if err := askTOTP(); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			o.say("That code is wrong or has expired.\n")
+			if err := askCode(); err != nil {
+				return nil, err
+			}
+		default:
+			return nil, fmt.Errorf("sign-in failed: %w", err)
+		}
+	}
+}
+
+// chooseOrg asks which organisation to sign in to. Only organisations the
+// user may use the gateway with can be picked; the others are listed with the
+// gateway's reason.
+func chooseOrg(o *Options, p *prompter, ms []gwclient.Membership, asked string) (string, error) {
+	var usable []gwclient.Membership
+	for _, m := range ms {
+		if m.CanUse && m.OrgID != "" {
+			usable = append(usable, m)
+		}
+	}
+	if asked != "" {
+		o.say("Organisation %s is not one you can sign in to here.\n", gwclient.Clean(asked))
+	}
+	if len(usable) == 0 {
+		var why []string
+		for _, m := range ms {
+			why = append(why, fmt.Sprintf("%s (%s): %s", m.OrgName, m.OrgID, orText(m.Reason, "no gateway access")))
+		}
+		if len(why) == 0 {
+			return "", errors.New("your account belongs to no organisation with gateway access")
+		}
+		return "", errors.New("none of your organisations allows gateway access: " + strings.Join(why, "; "))
+	}
+	if len(usable) == 1 && asked == "" {
+		return usable[0].OrgID, nil
+	}
+	o.say("Your account belongs to more than one organisation:\n")
+	for i, m := range usable {
+		o.say("  %d. %s (%s)\n", i+1, m.OrgName, m.OrgID)
+	}
+	for _, m := range ms {
+		if !m.CanUse {
+			o.say("     %s (%s): %s\n", m.OrgName, m.OrgID, orText(m.Reason, "no gateway access"))
+		}
+	}
+	for tries := 0; tries < 3; tries++ {
+		a, err := p.ask(fmt.Sprintf("Organisation [1-%d]: ", len(usable)))
+		if err != nil {
+			return "", err
+		}
+		if n, err := strconv.Atoi(a); err == nil && n >= 1 && n <= len(usable) {
+			return usable[n-1].OrgID, nil
+		}
+		for _, m := range usable {
+			if a == m.OrgID {
+				return a, nil
+			}
+		}
+		o.say("Type a number from the list.\n")
+	}
+	return "", errors.New("no organisation chosen")
+}
+
+func orText(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}
+
+func deviceLogin(ctx context.Context, o *Options, dpop *gwclient.DPoP) (*gwclient.TokenResponse, error) {
+	a, err := o.Client.StartDeviceLogin(ctx, dpop, o.Store.Kind())
+	if err != nil {
+		return nil, fmt.Errorf("could not start device sign-in: %w", err)
+	}
+	o.say("To sign in, open this page on any device (a phone is fine):\n\n  %s\n\nand enter the code:  %s\n\n", a.VerificationURI, a.UserCode)
+	if a.VerificationURIComplete != "" {
+		o.say("Or open %s\n\n", a.VerificationURIComplete)
+	}
+	o.say("Only approve this code on the page if you started this sign-in yourself.\nWaiting for approval (the code expires in %d minutes)...\n", (a.ExpiresIn+59)/60)
+	interval := time.Duration(a.Interval) * time.Second
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	deadline := time.Now().Add(time.Duration(a.ExpiresIn) * time.Second)
+	for {
+		if err := o.sleep(ctx, interval); err != nil {
+			return nil, err
+		}
+		t, err := o.Client.PollDeviceLogin(ctx, dpop, a.DeviceCode)
+		if err == nil {
+			return t, nil
+		}
+		switch {
+		case gwclient.IsCode(err, "authorization_pending"):
+		case gwclient.IsCode(err, "slow_down"):
+			interval += 5 * time.Second
+		case gwclient.IsCode(err, "access_denied"):
+			return nil, errors.New("the sign-in was denied on the approval page")
+		case gwclient.IsCode(err, "expired_token"):
+			return nil, errors.New("the code expired before it was approved: run `acog login` again")
+		case gwclient.Retryable(err):
+			// A transient failure: keep polling until the code expires.
+		default:
+			return nil, fmt.Errorf("device sign-in failed: %w", err)
+		}
+		if time.Now().After(deadline) {
+			return nil, errors.New("the code expired before it was approved: run `acog login` again")
+		}
+	}
+}
+
+// storeSignin stores the new sign-in under the profile lock, replacing (and
+// revoking) the previous one.
+func storeSignin(ctx context.Context, o *Options, key *ecdsa.PrivateKey, dpop *gwclient.DPoP, t *gwclient.TokenResponse) error {
 	pemKey, err := jose.MarshalPrivateKey(key)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	stored := false // whether the locked store phase ran (and may have changed state)
 	err = withLock(o.Lock, func() error {
@@ -227,9 +432,9 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 				_ = o.Store.Delete(item)
 			}
 		}
-		return nil, err
+		return err
 	}
-	return t, nil
+	return nil
 }
 
 // Logout revokes the grant server-side (best effort, at the gateway that
@@ -255,19 +460,4 @@ func Logout(ctx context.Context, profile, userAgent string, st secrets.Store, fa
 		return confirmed, fmt.Errorf("delete the fallback refresh token: %w", err)
 	}
 	return confirmed, nil
-}
-
-// OpenBrowser opens u with the platform's URL handler. The URL is passed as a
-// single argument, never through a shell.
-func OpenBrowser(u string) error {
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "darwin":
-		cmd = exec.Command("open", u)
-	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
-	default:
-		cmd = exec.Command("xdg-open", u)
-	}
-	return cmd.Start()
 }

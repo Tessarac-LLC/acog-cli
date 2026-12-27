@@ -42,24 +42,42 @@ func newHarness(t *testing.T) *harness {
 		"ANTHROPIC_BASE_URL", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_FEDERATION_RULE_ID"} {
 		t.Setenv(k, "")
 	}
+	gw.AddAccount(testEmail, &fakegw.Account{Memberships: []fakegw.Membership{{OrgID: gw.OrgID, OrgName: "Test", CanUse: true}}})
 	return &harness{gw: gw, dirs: config.Dirs{Config: d + "/cfg", State: d + "/state"}}
 }
 
 func (h *harness) run(t *testing.T, stdin string, args ...string) (int, string, string) {
 	t.Helper()
+	return h.runIn(t, strings.NewReader(stdin), args...)
+}
+
+// lazyLines answers one prompt per read, computing each answer when it is
+// read (so a test can type the code that was just emailed).
+type lazyLines []func() string
+
+func (l *lazyLines) Read(p []byte) (int, error) {
+	if len(*l) == 0 {
+		return 0, io.EOF
+	}
+	line := (*l)[0]() + "\n"
+	*l = (*l)[1:]
+	return copy(p, line), nil
+}
+
+const testEmail = "dev@example.com"
+
+// login signs in by email code, typing the code the fake gateway emailed.
+func (h *harness) login(t *testing.T, extra ...string) (int, string, string) {
+	t.Helper()
+	in := lazyLines{func() string { return h.gw.Mailbox(testEmail) }}
+	return h.runIn(t, &in, append([]string{"login", "--email", testEmail}, extra...)...)
+}
+
+func (h *harness) runIn(t *testing.T, stdin io.Reader, args ...string) (int, string, string) {
+	t.Helper()
 	var out, errb bytes.Buffer
-	app := &App{Stdout: &out, Stderr: &errb, Stdin: strings.NewReader(stdin), Dirs: h.dirs,
+	app := &App{Stdout: &out, Stderr: &errb, Stdin: stdin, Dirs: h.dirs,
 		SourceEnv: sources.DefaultEnv(),
-		OpenBrowser: func(u string) error {
-			go func() {
-				resp, err := http.Get(u)
-				if err == nil {
-					_, _ = io.Copy(io.Discard, resp.Body)
-					resp.Body.Close()
-				}
-			}()
-			return nil
-		},
 		Exec: func(path string, argv, env []string) error {
 			h.execed, h.execEnv = argv, env
 			return nil
@@ -113,7 +131,7 @@ func TestTokenFailureExitsNonZeroWithEmptyStdout(t *testing.T) {
 func TestLoginTokenLogout(t *testing.T) {
 	h := newHarness(t)
 	h.configure(t)
-	code, _, errOut := h.run(t, "", "login")
+	code, _, errOut := h.login(t)
 	if code != 0 {
 		t.Fatalf("login: %s", errOut)
 	}
@@ -299,7 +317,7 @@ func TestRecordedSecretStoreIsUsed(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.configure(t)
-	if code, _, e := h.run(t, "", "login"); code != 0 {
+	if code, _, e := h.login(t); code != 0 {
 		t.Fatal(e)
 	}
 	_, out, _ := h.run(t, "", "status")
@@ -385,7 +403,7 @@ func TestEnrolRecordsGatewayAndRolloverRefusesOthers(t *testing.T) {
 func TestLogoutClearsSigninGatewayCache(t *testing.T) {
 	h := newHarness(t)
 	h.configure(t)
-	h.run(t, "", "login")
+	h.login(t)
 	if code, _, _ := h.run(t, "", "token"); code != 0 {
 		t.Fatal("token")
 	}
@@ -450,7 +468,7 @@ func TestEnrolValidatesIdsAndStatusIsClean(t *testing.T) {
 func TestEnrolRefusesSigninProfile(t *testing.T) {
 	h := newHarness(t)
 	h.configure(t)
-	h.run(t, "", "login")
+	h.login(t)
 	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-")
 	if code == 0 || !strings.Contains(errOut, "holds a sign-in") {
 		t.Fatalf("enrolled over a sign-in profile: %d %s", code, errOut)
@@ -540,5 +558,40 @@ func TestEnrolRefusesStoreOnlySignin(t *testing.T) {
 	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-")
 	if code == 0 || !strings.Contains(errOut, "holds a sign-in") {
 		t.Fatalf("enrolled over a store-only sign-in: %d %s", code, errOut)
+	}
+}
+
+func TestLoginDeviceFlow(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	h.gw.Set(func(s *fakegw.Server) { s.DeviceInterval = 1 })
+	go func() {
+		for i := 0; i < 200; i++ {
+			if c := h.gw.LastUserCode(); c != "" && h.gw.ApproveDevice(c, h.gw.OrgID) {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}()
+	code, _, errOut := h.run(t, "", "login", "--device")
+	if code != 0 {
+		t.Fatalf("login --device: %s", errOut)
+	}
+	for _, want := range []string{h.gw.GatewayURL() + "/device", "and enter the code:", "Waiting for approval", "Signed in (profile"} {
+		if !strings.Contains(errOut, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, errOut)
+		}
+	}
+	if code, out, _ := h.run(t, "", "token"); code != 0 || !strings.HasPrefix(out, "acog_fat_") {
+		t.Fatalf("token after device login: %d %q", code, out)
+	}
+}
+
+func TestLoginWithoutTerminalInputExplains(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	code, out, errOut := h.run(t, "", "login")
+	if code == 0 || out != "" || !strings.Contains(errOut, "run `acog login` in a terminal") {
+		t.Fatalf("code %d stdout %q stderr %q", code, out, errOut)
 	}
 }

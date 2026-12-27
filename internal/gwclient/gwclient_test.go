@@ -220,3 +220,20 @@ func TestTokenStatusNeedsHTTP200(t *testing.T) {
 		t.Fatalf("a 503 claiming active was read as %s", got)
 	}
 }
+
+func TestDeviceVerificationURLMustBeHTTPS(t *testing.T) {
+	for u, ok := range map[string]bool{
+		"https://acog.example/device":    true,
+		"http://127.0.0.1:8080/device":   true,
+		"http://localhost/device":        true,
+		"http://acog.example/device":     false,
+		"javascript:alert(1)":            false,
+		"https://user:pw@acog.example/x": false,
+		"file:///etc/passwd":             false,
+		"":                               false,
+	} {
+		if got := httpsOrLoopback(u); got != ok {
+			t.Errorf("httpsOrLoopback(%q) = %v, want %v", u, got, ok)
+		}
+	}
+}
