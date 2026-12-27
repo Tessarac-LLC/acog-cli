@@ -80,6 +80,8 @@ type Server struct {
 	// Accounts are the identity provider's users, by email.
 	Accounts map[string]*Account
 	mailbox  map[string]string // email -> last sign-in code sent
+	// emailWrong counts refused codes per address across every login.
+	emailWrong map[string]int
 	// LoginRateLimited makes POST /v1/federation/login/email answer 429.
 	LoginRateLimited bool
 	// NoEmailLogin models a gateway without email sign-in (self-host): every
@@ -167,7 +169,7 @@ func New() *Server {
 		Now: time.Now, OrgID: "org_test", RuleID: "fdr_oidc", IssuerKey: ik,
 		Issuer: "https://issuer.example", Lifetime: 300 * time.Second,
 		tokens: map[string]*token{}, logins: map[string]*emailLogin{}, devices: map[string]*deviceAuth{},
-		Accounts: map[string]*Account{}, mailbox: map[string]string{}, grants: map[string]*grant{},
+		Accounts: map[string]*Account{}, mailbox: map[string]string{}, emailWrong: map[string]int{}, grants: map[string]*grant{},
 		refresh: map[string]*refreshRec{}, jtis: map[string]bool{}, replay: map[string]bool{},
 		lineages: map[string]*lineage{}, enrCodes: map[string]*enrCode{},
 	}
@@ -750,6 +752,13 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 	refuse := func(l *emailLogin) {
 		if l != nil {
 			l.wrong++
+			// A second limit per address across every login (20 a day on the
+			// real gateway) stops guessing spread over many logins.
+			s.emailWrong[l.email]++
+			if s.emailWrong[l.email] >= 20 {
+				oauthErr(w, 400, "email_login_paused", "email sign-in is paused for this address; run acog login --device")
+				return
+			}
 			if l.wrong >= 5 {
 				oauthErr(w, 400, "invalid_grant", tooMany)
 				return
@@ -758,6 +767,10 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 		oauthErr(w, 400, "invalid_grant", generic)
 	}
 	l := s.logins[in.LoginID]
+	if l != nil && s.emailWrong[l.email] >= 20 {
+		oauthErr(w, 400, "email_login_paused", "email sign-in is paused for this address; run acog login --device")
+		return
+	}
 	if l != nil && l.wrong >= 5 {
 		oauthErr(w, 400, "invalid_grant", tooMany)
 		return

@@ -252,6 +252,11 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 			// console's own sign-in on the approval page handles each.
 			o.say("Your account finishes signing in on a web page (for example, your organization uses SSO). Continuing with device sign-in.\n")
 			return deviceLogin(ctx, o, dpop)
+		case "email_login_paused":
+			// Too many wrong codes for this address across sign-ins: the
+			// gateway stops email codes for it, so offering another would
+			// only fail. Device sign-in still works.
+			return nil, errors.New("Email sign-in is paused for this address; run `acog login --device`")
 		case "invalid_grant":
 			wrong++
 			if wrong >= maxWrong || strings.Contains(lr.Err.Description, "too many attempts") {

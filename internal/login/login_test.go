@@ -261,6 +261,43 @@ func TestGatewayTooManyAttemptsStopsAtOnce(t *testing.T) {
 	}
 }
 
+// Wrong codes spread over many logins pause email sign-in for the address:
+// the CLI stops at once, offers no other code, and points at --device.
+func TestEmailLoginPausedAfterManyWrongCodes(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, singleOrg())
+	const paused = "Email sign-in is paused for this address; run `acog login --device`"
+	wrongs := func() []func() string {
+		return []func() string{typed("000001"), typed("000002"), typed("000003"), typed("000004"), typed("000005")}
+	}
+	for i := 0; i < 3; i++ {
+		_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail,
+			Out: &out{}, In: &terminal{answers: wrongs()}})
+		if err == nil || !strings.Contains(err.Error(), "too many wrong codes") {
+			t.Fatalf("login %d: got %v", i+1, err)
+		}
+	}
+	// The 20th wrong code pauses the address.
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail,
+		Out: &out{}, In: &terminal{answers: wrongs()}})
+	if err == nil || err.Error() != paused {
+		t.Fatalf("20th wrong code: got %v", err)
+	}
+	// A later sign-in is refused even with the right code, and no second code is asked for.
+	var o out
+	_, err = Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &o,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail), mailed(e.gw, devEmail)}}})
+	if err == nil || err.Error() != paused {
+		t.Fatalf("after pause: got %v", err)
+	}
+	if n := strings.Count(o.String(), "Code from the email: "); n != 1 {
+		t.Fatalf("asked for %d codes after the pause, want 1:\n%s", n, o.String())
+	}
+	if _, err := e.store.Get(tokens.RefreshItem("p")); err == nil {
+		t.Fatal("a paused sign-in stored credentials")
+	}
+}
+
 func threeOrgs() *fakegw.Account {
 	return &fakegw.Account{Memberships: []fakegw.Membership{
 		{OrgID: "org_a", OrgName: "Alpha", CanUse: true},
