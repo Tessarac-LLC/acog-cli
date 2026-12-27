@@ -142,7 +142,12 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 		"dpop_jkt":              {dpop.Thumbprint()},
 	}.Encode()
 	if o.Out != nil {
-		fmt.Fprintf(o.Out, "Opening your browser to sign in. If it does not open, visit:\n\n  %s\n\n", authURL)
+		if o.OpenBrowser != nil {
+			fmt.Fprintf(o.Out, "Opening your browser to sign in. If it does not open, visit:\n\n  %s\n\n", authURL)
+		} else {
+			// The redirect goes to this computer's loopback, so the URL must be opened here.
+			fmt.Fprintf(o.Out, "To sign in, open this URL in a browser on this computer:\n\n  %s\n\n", authURL)
+		}
 	}
 	if o.OpenBrowser != nil {
 		if err := o.OpenBrowser(authURL); err != nil && o.Out != nil {
