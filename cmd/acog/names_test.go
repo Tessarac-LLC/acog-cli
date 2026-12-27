@@ -44,40 +44,52 @@ func TestPublishedNames(t *testing.T) {
 	}
 }
 
-// caskStepProblems lists calls in the cask's install steps that Homebrew 7
-// cannot load: its install-step DSL accepts only canonical step calls (run,
-// remove, …) with paths relative to the staged directory, so a cask using
-// system_command or interpolating staged_path is "unreadable" and
-// `brew install --cask` fails.
-func caskStepProblems(goreleaser string) []string {
-	_, after, ok := strings.Cut(goreleaser, "install_steps: |\n")
-	if !ok {
-		return []string{"no install_steps hook"}
-	}
-	block, _, _ := strings.Cut(after, "\n\n")
+// macOSTrustProblems lists what would let a macOS binary reach users without
+// Apple's checks: the cask clearing the quarantine flag itself, notarization
+// not configured, or a full release able to run without the notarization
+// secrets.
+func macOSTrustProblems(goreleaser, release string) []string {
 	var problems []string
-	for _, bad := range []string{"system_command", "staged_path", "OS.mac?"} {
-		if strings.Contains(block, bad) {
-			problems = append(problems, bad)
+	for _, bad := range []string{"com.apple.quarantine", "install_steps", "postflight"} {
+		if strings.Contains(goreleaser, bad) {
+			problems = append(problems, ".goreleaser.yaml: the cask must not touch quarantine ("+bad+")")
 		}
 	}
-	if !strings.Contains(block, `run "/usr/bin/xattr"`) {
-		problems = append(problems, "no quarantine-clearing run step")
+	for _, want := range []string{"notarize:\n  macos:\n    - ids: [acog]", `isEnvSet "MACOS_SIGN_P12"`, "wait: true"} {
+		if !strings.Contains(goreleaser, want) {
+			problems = append(problems, ".goreleaser.yaml lacks "+want)
+		}
+	}
+	_, guard, ok := strings.Cut(release, "- name: macOS signing and notarization secrets are set (releases)\n")
+	if !ok {
+		return append(problems, "release.yml: no secrets guard step")
+	}
+	guard, _, _ = strings.Cut(guard, "\n      - name:")
+	if !strings.Contains(guard, "if: needs.verify.outputs.prerelease == 'false'") {
+		problems = append(problems, "release.yml: the guard does not run for full releases")
+	}
+	for _, s := range []string{"MACOS_SIGN_P12", "MACOS_SIGN_PASSWORD", "MACOS_NOTARY_ISSUER_ID", "MACOS_NOTARY_KEY_ID", "MACOS_NOTARY_KEY"} {
+		if !strings.Contains(guard, "secrets."+s) {
+			problems = append(problems, "release.yml: the guard does not check "+s)
+		}
 	}
 	return problems
 }
 
-func TestCaskStepsLoadInHomebrew7(t *testing.T) {
-	b, err := os.ReadFile("../../.goreleaser.yaml")
-	if err != nil {
-		t.Fatal(err)
+func TestMacOSReleasesAreNotarized(t *testing.T) {
+	read := func(p string) string {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.ReplaceAll(string(b), "\r\n", "\n")
 	}
-	if p := caskStepProblems(strings.ReplaceAll(string(b), "\r\n", "\n")); len(p) > 0 {
-		t.Errorf(".goreleaser.yaml cask install_steps: %v", p)
+	if p := macOSTrustProblems(read("../../.goreleaser.yaml"), read("../../.github/workflows/release.yml")); len(p) > 0 {
+		t.Errorf("%v", p)
 	}
-	// The form that Homebrew 7 refuses to load must be caught.
-	old := "install_steps: |\n  if OS.mac?\n    system_command \"/usr/bin/xattr\", args: [\"-d\", \"com.apple.quarantine\", \"#{staged_path}/acog\"]\n  end\n\nwinget:"
-	if p := caskStepProblems(old); len(p) == 0 {
-		t.Error("the system_command/staged_path form was not reported")
+	// The earlier configuration (quarantine cleared by the cask, nothing notarized) must be caught.
+	old := "    hooks:\n      post:\n        install_steps: |\n          run \"/usr/bin/xattr\", args: [\"-d\", \"com.apple.quarantine\", \"acog\"]\n"
+	if p := macOSTrustProblems(old, "- name: goreleaser release\n"); len(p) < 3 {
+		t.Errorf("old configuration not caught: %v", p)
 	}
 }
