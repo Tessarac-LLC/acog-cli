@@ -1,0 +1,182 @@
+# Using acog with your tools
+
+`acog token` prints one valid ACOG gateway token on stdout and nothing else. It
+caches the token until 60 seconds before it expires, checks a cached token with the
+gateway every 30 seconds, and replaces it at once if it was revoked. Every tool below
+simply runs it again when it needs a token or gets a 401, so revocations and
+expiries are handled without restarting anything.
+
+Replace `https://acog.tessarac.com/gateway` with your gateway URL if you use a
+different one (`acog status` shows the configured one).
+
+## Developer laptop: sign in once
+
+```bash
+acog configure --gateway https://acog.tessarac.com/gateway --default
+acog login
+```
+
+`acog login` opens your browser. Your device key and refresh token are stored in the
+OS keychain (macOS login keychain, Windows Credential Manager, or the Secret Service on
+Linux); `acog status` shows where.
+
+## Claude Code
+
+In `~/.claude/settings.json` (or the project's `.claude/settings.json`):
+
+```json
+{
+  "apiKeyHelper": "acog token",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://acog.tessarac.com/gateway",
+    "CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "60000"
+  }
+}
+```
+
+Claude Code runs the helper again every `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` and on any
+401/403, so a revoked token is replaced on the next request. Unset
+`ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` so they do not take precedence.
+
+## OpenAI Python SDK
+
+The `api_key` argument accepts a function the SDK calls before each request.
+
+```python
+import subprocess
+from openai import OpenAI
+
+def acog_token() -> str:
+    return subprocess.run(["acog", "token"], check=True, capture_output=True,
+                          text=True, timeout=15).stdout.strip()
+
+client = OpenAI(base_url="https://acog.tessarac.com/gateway/v1", api_key=acog_token)
+```
+
+## OpenAI Node SDK
+
+```js
+import { execFileSync } from "node:child_process";
+import OpenAI from "openai";
+
+const client = new OpenAI({
+  baseURL: "https://acog.tessarac.com/gateway/v1",
+  apiKey: async () => execFileSync("acog", ["token"], { encoding: "utf8", timeout: 15000 }).trim(),
+});
+```
+
+## LangChain (Python)
+
+```python
+from langchain_openai import ChatOpenAI
+
+llm = ChatOpenAI(model="gpt-4.1", base_url="https://acog.tessarac.com/gateway/v1",
+                 api_key=acog_token)  # the function above
+```
+
+## Codex CLI
+
+In `~/.codex/config.toml`:
+
+```toml
+model_provider = "acog"
+
+[model_providers.acog]
+name = "ACOG"
+base_url = "https://acog.tessarac.com/gateway/v1"
+
+[model_providers.acog.auth]
+command = "acog"
+args = ["token"]
+timeout_ms = 15000
+```
+
+Keep `timeout_ms` at 15000: the default of 5 seconds can expire while `acog` waits for
+another `acog` process that is refreshing the same sign-in.
+
+## Tools that only take a fixed key (Cline, Continue, Cursor, Aider, Gemini CLI, Copilot BYOK)
+
+Run the local proxy and give the tool its local key:
+
+```bash
+acog proxy --show-key      # the key to paste into the tool as its API key
+acog proxy                 # listens on http://127.0.0.1:18787
+```
+
+Set the tool's base URL to `http://127.0.0.1:18787` plus the path it expects (for
+OpenAI-compatible tools, `http://127.0.0.1:18787/v1`; for Anthropic-format tools,
+`http://127.0.0.1:18787`). The local key never leaves your machine: the proxy checks
+it, removes it, and sends the request to your gateway with a fresh ACOG token. It
+refuses requests from web pages, requests addressed to any other host name, and
+requests without the key, so other users and websites cannot use it. The key is
+stored in your keychain and stays the same across restarts, so the tool keeps
+working after a reboot.
+
+To start it at login, run `acog proxy` from a launchd agent (macOS), a systemd user
+unit (Linux) or a scheduled task (Windows).
+
+## CI
+
+GitHub Actions (the job needs `permissions: id-token: write`):
+
+```yaml
+- run: echo "ACOG_API_KEY=$(acog token --source github-actions)" >> "$GITHUB_ENV"
+  env:
+    ACOG_GATEWAY_URL: https://acog.tessarac.com/gateway
+    ACOG_ORGANIZATION_ID: org_…
+    ACOG_FEDERATION_RULE_ID: fdr_…
+```
+
+GitLab CI:
+
+```yaml
+job:
+  id_tokens:
+    ACOG_ID_TOKEN:
+      aud: https://acog.tessarac.com/gateway/o/org_…
+  script:
+    - acog exec --source gitlab:ACOG_ID_TOKEN -- ./run-evals.sh
+```
+
+## Kubernetes sidecar
+
+Project a service-account token with the ACOG audience and run the proxy beside the
+app. Keep the local key in a Secret mounted with mode 0400.
+
+```yaml
+volumes:
+  - name: acog-token
+    projected:
+      sources:
+        - serviceAccountToken:
+            audience: https://acog.tessarac.com/gateway/o/org_…
+            expirationSeconds: 3600
+            path: token
+containers:
+  - name: acog
+    image: <acog image>
+    args: ["proxy", "--source", "k8s:/var/run/secrets/acog/token",
+           "--local-key-file", "/etc/acog/local-key"]
+    env:
+      - {name: ACOG_GATEWAY_URL, value: https://acog.tessarac.com/gateway}
+      - {name: ACOG_ORGANIZATION_ID, value: org_…}
+      - {name: ACOG_FEDERATION_RULE_ID, value: fdr_…}
+    volumeMounts:
+      - {name: acog-token, mountPath: /var/run/secrets/acog}
+```
+
+The app then uses `http://127.0.0.1:18787` with the local key.
+
+## Hosts with no platform identity (on-prem VMs)
+
+An admin creates a one-time enrolment code in the console. On the host:
+
+```bash
+acog configure --gateway https://acog.tessarac.com/gateway --default
+acog enroll --code -          # paste the code, then Enter
+acog token                    # signs with the host key
+```
+
+The host key is a P-256 key in an owner-only file and is replaced automatically every
+day. If the host is cloned (for example from a VM snapshot), the gateway notices when
+both copies use the key and stops accepting it; enrol the host again with a new code.
