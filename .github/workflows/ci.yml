@@ -205,7 +205,9 @@ jobs:
           cache: false
       - name: govulncheck (every reachable advisory fails)
         run: |
+          # Built for this runner; GOOS below selects only what it analyses.
+          GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           for os in linux darwin windows; do
             echo "== $os"
-            GOOS=$os go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+            GOOS=$os "$RUNNER_TEMP/bin/govulncheck" ./...
           done

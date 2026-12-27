@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
+	"github.com/Tessarac-LLC/acog-cli/internal/fsutil"
 	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
 	"github.com/Tessarac-LLC/acog-cli/internal/jose"
 	"github.com/Tessarac-LLC/acog-cli/internal/lock"
@@ -289,8 +290,10 @@ func (a *App) localProxyKey(name, file string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if fi, err := os.Stat(file); err == nil && fi.Mode().Perm()&0o077 != 0 {
-			return "", fmt.Errorf("%s must be readable by its owner only (chmod 600)", file)
+		// Unix: owner-only mode required. Windows: file modes do not apply;
+		// keep the file under your user profile, whose ACL is private.
+		if err := fsutil.CheckPrivateFile(file); err != nil {
+			return "", err
 		}
 		k := strings.TrimSpace(string(b))
 		if len(k) < 32 {

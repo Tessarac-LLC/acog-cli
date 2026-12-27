@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -136,7 +137,7 @@ func TestRotatedRefreshStoreFailureDoesNotEndGrant(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(fb); len(ents) != 1 {
 		t.Fatalf("fallback files: %v", ents)
-	} else if fi, _ := os.Stat(filepath.Join(fb, ents[0].Name())); fi.Mode().Perm() != 0o600 {
+	} else if fi, _ := os.Stat(filepath.Join(fb, ents[0].Name())); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("fallback file mode %v", fi.Mode().Perm())
 	}
 	// The keychain works again: the next process stores the token there and
@@ -405,6 +406,9 @@ func TestLogoutUsesAndDeletesFallbackToken(t *testing.T) {
 }
 
 func TestUnremovableFallbackKeptCurrent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory modes do not stop deletion on Windows")
+	}
 	e := setup(t)
 	e.login(t)
 	e.gw.Set(func(s *fakegw.Server) { s.LostResponseWindow = -1 })
@@ -437,6 +441,9 @@ func TestUnremovableFallbackKeptCurrent(t *testing.T) {
 
 // Round-3 finding 6 (M12): a fallback file readable by others is ignored.
 func TestLooseFallbackFileIgnored(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes do not apply on Windows")
+	}
 	e := setup(t)
 	e.login(t)
 	fb := t.TempDir()

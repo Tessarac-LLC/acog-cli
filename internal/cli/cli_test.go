@@ -337,6 +337,9 @@ func TestTokenDeadline(t *testing.T) {
 }
 
 func TestLocalKeyFileMustBeOwnerOnly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes do not apply on Windows")
+	}
 	h := newHarness(t)
 	h.configure(t)
 	p := filepath.Join(t.TempDir(), "k")

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,7 +47,7 @@ func TestEnrollAndExchange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if fi.Mode().Perm() != 0o600 {
+	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("host key mode %v, want 0600", fi.Mode().Perm())
 	}
 	r := f.regFetcher(f.dirs)
@@ -212,6 +213,9 @@ func TestSupersededKeyAfterGraceQuarantines(t *testing.T) {
 }
 
 func TestRegisteredRefusesLooseKeyPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes do not apply on Windows")
+	}
 	f := newFixture(t)
 	f.enroll(t)
 	p := filepath.Join(f.dirs.Config, "registered", "p", "current.pem")
