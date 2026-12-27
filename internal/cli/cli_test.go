@@ -437,3 +437,43 @@ func TestRecordedKeychainUnavailableFails(t *testing.T) {
 		t.Fatalf("fell back silently: %d %s", code, errOut)
 	}
 }
+
+// Round-3 finding 2: gateway-supplied ids are validated at enrolment, and
+// status never prints control characters even from a tampered state file.
+func TestEnrolValidatesIdsAndStatusIsClean(t *testing.T) {
+	h := newHarness(t)
+	h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default")
+	h.gw.Set(func(s *fakegw.Server) { s.EnrollLineage = "lin_\x1b[2J\x1b[31mPWNED" })
+	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-")
+	if code == 0 || strings.ContainsRune(errOut, 0x1b) || !strings.Contains(errOut, "invalid lineage_id") {
+		t.Fatalf("escape-laden lineage accepted: %d %q", code, errOut)
+	}
+	dir := filepath.Join(h.dirs.Config, "registered", "default")
+	_ = os.MkdirAll(dir, 0o700)
+	_ = os.WriteFile(filepath.Join(dir, "state.json"),
+		[]byte(`{"lineage_id":"lin_\u001b]8;;https://evil.example\u0007x","federation_rule_id":"fdr_\u001b[2J","kid":"abcdefghijk"}`), 0o600)
+	_, out, _ := h.run(t, "", "status")
+	if strings.ContainsAny(out, "\x1b\x07") {
+		t.Fatalf("status printed control characters: %q", out)
+	}
+}
+
+// Round-3 finding 8: enrolment never repoints a profile used for sign-in.
+func TestEnrolRefusesSigninProfile(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	h.run(t, "", "login")
+	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-")
+	if code == 0 || !strings.Contains(errOut, "holds a sign-in") {
+		t.Fatalf("enrolled over a sign-in profile: %d %s", code, errOut)
+	}
+	h.run(t, "", "configure", "--profile", "ci", "--source", "github-actions")
+	code, _, errOut = h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--profile", "ci", "--code", "-")
+	if code == 0 || !strings.Contains(errOut, "--source github-actions") {
+		t.Fatalf("enrolled over a federated profile: %d %s", code, errOut)
+	}
+	code, _, errOut = h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--profile", "host", "--gateway", h.gw.GatewayURL(), "--code", "-")
+	if code != 0 {
+		t.Fatalf("enrol on a fresh profile: %s", errOut)
+	}
+}

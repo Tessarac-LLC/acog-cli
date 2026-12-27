@@ -108,7 +108,8 @@ func (a *App) loginCmd() *cobra.Command {
 			}
 			opts := login.Options{Profile: name, Client: gwclient.New(p.GatewayURL, a.userAgent()), Store: st,
 				Resource: p.GatewayURL, Out: a.Stderr,
-				Lock: func(f func() error) error { return a.withProfileLockWait(cmd.Context(), name, 30*time.Second, f) }}
+				FallbackDir: tokens.SigninFallbackDir(a.Dirs.Config),
+				Lock:        func(f func() error) error { return a.withProfileLockWait(cmd.Context(), name, 30*time.Second, f) }}
 			if !noBrowser {
 				opts.OpenBrowser = a.OpenBrowser
 			}
@@ -156,7 +157,7 @@ func (a *App) logoutCmd() *cobra.Command {
 				if b, gerr := st.Get(tokens.GatewayItem(name)); gerr == nil {
 					gws = append(gws, string(b))
 				}
-				confirmed, lerr = login.Logout(ctx, name, a.userAgent(), st)
+				confirmed, lerr = login.Logout(ctx, name, a.userAgent(), st, tokens.SigninFallbackDir(a.Dirs.Config))
 				for _, gw := range gws {
 					pp := p
 					pp.GatewayURL = gw
@@ -454,6 +455,14 @@ enrolment, ` + "`acog token --source registered`" + ` signs in with the host key
 			if strings.TrimSpace(code) == "" {
 				return errors.New("an enrolment code is required (--code - to read it from stdin)")
 			}
+			if p.Source != "" && p.Source != "registered" {
+				return fmt.Errorf("profile %q uses --source %s; enrol with its own profile (for example --profile host) so the two do not replace each other", name, p.Source)
+			}
+			if ss, serr := a.store(); serr == nil {
+				if _, gerr := ss.Get(tokens.RefreshItem(name)); gerr == nil {
+					return fmt.Errorf("profile %q holds a sign-in; enrol with its own profile (for example --profile host)", name)
+				}
+			}
 			var st *tokens.RegState
 			err = a.withProfileLock(ctx, name, func() error {
 				var e error
@@ -515,28 +524,35 @@ func (a *App) statusCmd() *cobra.Command {
 				return err
 			}
 			w := a.Stdout
-			fmt.Fprintf(w, "profile:        %s\ngateway:        %s\n", name, p.GatewayURL)
+			c := gwclient.Clean
+			fmt.Fprintf(w, "profile:        %s\ngateway:        %s\n", name, c(p.GatewayURL))
 			if p.OrgID != "" || p.RuleID != "" {
-				fmt.Fprintf(w, "organization:   %s\nrule:           %s\naudience:       %s\n", p.OrgID, p.RuleID, p.DefaultAudience())
+				fmt.Fprintf(w, "organization:   %s\nrule:           %s\naudience:       %s\n", c(p.OrgID), c(p.RuleID), c(p.DefaultAudience()))
 			}
 			src := p.Source
 			if src == "" {
 				src = "signin (default)"
 			}
-			fmt.Fprintf(w, "source:         %s\n", src)
+			fmt.Fprintf(w, "source:         %s\n", c(src))
 			if st, err := a.store(); err == nil {
 				_, kerr := st.Get(tokens.RefreshItem(name))
 				fmt.Fprintf(w, "signed in:      %v\nsecret storage: %s\n", kerr == nil, st.Location())
+				if gw, gerr := st.Get(tokens.GatewayItem(name)); gerr == nil {
+					fmt.Fprintf(w, "signed in to:   %s\n", c(string(gw)))
+				}
 			} else {
 				fmt.Fprintf(w, "secret storage: unavailable (%v)\n", err)
+			}
+			if fb := tokens.FallbackFiles(tokens.SigninFallbackDir(a.Dirs.Config), name); len(fb) > 0 {
+				fmt.Fprintf(w, "fallback token: %s (the keychain refused the last rotated refresh token)\n", fb[0])
 			}
 			if rs, err := tokens.LoadRegState(a.Dirs, name); err == nil {
 				kid := rs.Kid
 				if len(kid) > 8 {
 					kid = kid[:8] + "…"
 				}
-				fmt.Fprintf(w, "registered:     lineage %s, rule %s, key %s created %s\n",
-					rs.LineageID, rs.RuleID, kid, rs.KeyCreatedAt.Format(time.RFC3339))
+				fmt.Fprintf(w, "registered:     lineage %s, rule %s, key %s created %s, gateway %s\n",
+					c(rs.LineageID), c(rs.RuleID), c(kid), rs.KeyCreatedAt.Format(time.RFC3339), c(rs.Gateway))
 			}
 			return nil
 		},

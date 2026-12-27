@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -35,6 +37,9 @@ type RegState struct {
 	// for it.
 	Gateway string `json:"gateway"`
 }
+
+// idPattern is the shape of organization, rule and lineage ids.
+var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // MinRollover is the shortest rollover interval the spec allows (1 h).
 const MinRollover = time.Hour
@@ -117,7 +122,7 @@ func Enroll(ctx context.Context, d config.Dirs, profile string, c *gwclient.Clie
 		return nil, err
 	}
 	if _, err := os.Stat(filepath.Join(regDir(d, profile), "state.json")); err == nil {
-		return nil, fmt.Errorf("this host is already enrolled for profile %q; use another --profile or `acog enroll --reset` after an admin quarantines the old lineage", profile)
+		return nil, fmt.Errorf("this host is already enrolled for profile %q; use another --profile, or, after an admin has quarantined the old lineage, delete %s and enrol again", profile, regDir(d, profile))
 	}
 	k, err := jose.GenerateKey()
 	if err != nil {
@@ -143,6 +148,17 @@ func Enroll(ctx context.Context, d config.Dirs, profile string, c *gwclient.Clie
 	}
 	if resp.Kid != "" && resp.Kid != kid {
 		return nil, errors.New("gateway registered a different key than the one sent")
+	}
+	for name, v := range map[string]string{"organization_id": resp.OrgID, "federation_rule_id": resp.RuleID, "lineage_id": resp.LineageID} {
+		if !idPattern.MatchString(v) {
+			return nil, fmt.Errorf("gateway enrolment answer has an invalid %s", name)
+		}
+	}
+	if resp.RuleID != ruleID {
+		return nil, errors.New("gateway enrolled the host under a different rule than the code names")
+	}
+	if au, err := url.Parse(resp.Audience); err != nil || au.Scheme != "https" || au.Host == "" || gwclient.Clean(resp.Audience) != resp.Audience {
+		return nil, errors.New("gateway enrolment answer has an invalid audience")
 	}
 	if err := writeKey(filepath.Join(regDir(d, profile), "current.pem"), k); err != nil {
 		return nil, err

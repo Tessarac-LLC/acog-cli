@@ -87,6 +87,10 @@ type Server struct {
 
 	dropRollover bool
 
+	// LastRevoked is the last refresh token presented to the revoke endpoint.
+	LastRevoked string
+	// EnrollLineage overrides the lineage id in the enrol answer.
+	EnrollLineage string
 	// KeyStorage records key_storage from the last redemption and enrolment.
 	RedeemKeyStorage, EnrollKeyStorage string
 }
@@ -652,6 +656,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.verifyDPoP(w, r, s.URL+"/v1/federation/revoke"); !ok {
 		return
 	}
+	s.LastRevoked = r.PostForm.Get("token")
 	if rr := s.refresh[r.PostForm.Get("token")]; rr != nil {
 		if g := s.grants[rr.grant]; g != nil {
 			g.revoked = true
@@ -705,7 +710,7 @@ func (s *Server) handleEnroll(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(201)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"organization_id": s.OrgID, "federation_rule_id": ec.ruleID, "lineage_id": l.id,
+		"organization_id": s.OrgID, "federation_rule_id": ec.ruleID, "lineage_id": or(s.EnrollLineage, l.id),
 		"audience": s.Audience, "kid": or(s.EnrollKid, in.PublicJWK.Thumbprint()), "rollover_interval_seconds": orInt(s.EnrollInterval, 86400),
 	})
 }

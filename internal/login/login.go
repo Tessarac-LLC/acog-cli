@@ -36,6 +36,10 @@ type Options struct {
 	OpenBrowser func(string) error
 	Out         io.Writer
 	Timeout     time.Duration
+	// FallbackDir is the sign-in fallback directory (tokens.SigninFallbackDir):
+	// the replaced grant is revoked with the live token found there, and the
+	// old files are deleted.
+	FallbackDir string
 	// Lock runs f holding the profile lock, so storing the new sign-in never
 	// interleaves with a refresher (spec §4.5: one refresher per profile).
 	// nil runs f directly (tests that do not exercise the race).
@@ -170,14 +174,17 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 	err = withLock(o.Lock, func() error {
 		// Best effort: end the grant this login replaces, at the gateway that
 		// issued it, with its own device key.
-		if old, err := o.Store.Get(tokens.RefreshItem(o.Profile)); err == nil {
+		if old := tokens.LiveRefreshToken(o.Store, o.Profile, o.FallbackDir); old != "" {
 			oldGW, gerr := o.Store.Get(tokens.GatewayItem(o.Profile))
 			ok, kerr := tokens.LoadDeviceKey(o.Store, o.Profile)
 			if gerr == nil && kerr == nil {
 				rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-				_ = gwclient.New(string(oldGW), o.Client.UserAgent).Revoke(rctx, gwclient.NewDPoP(ok), string(old))
+				_ = gwclient.New(string(oldGW), o.Client.UserAgent).Revoke(rctx, gwclient.NewDPoP(ok), old)
 				cancel()
 			}
+		}
+		if err := tokens.ClearFallback(o.FallbackDir, o.Profile); err != nil {
+			return fmt.Errorf("delete the old sign-in's fallback token: %w", err)
 		}
 		// The gateway binding is removed first and written last: if any write
 		// below fails, the profile reads as signed out instead of pairing the
@@ -197,6 +204,14 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 		return nil
 	})
 	if err != nil {
+		// The new grant could not be stored: end it rather than leave it live
+		// and unreachable for its lifetime, and remove what was written.
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = o.Client.Revoke(rctx, dpop, t.RefreshToken)
+		cancel()
+		for _, item := range []string{tokens.RefreshItem(o.Profile), tokens.DeviceKeyItem(o.Profile), tokens.GatewayItem(o.Profile)} {
+			_ = o.Store.Delete(item)
+		}
 		return nil, err
 	}
 	return t, nil
@@ -205,24 +220,24 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 // Logout revokes the grant server-side (best effort, at the gateway that
 // issued it) and deletes local state. It reports whether the server confirmed
 // the revocation. Run it under the profile lock (see Options.Lock).
-func Logout(ctx context.Context, profile, userAgent string, st secrets.Store) (bool, error) {
+func Logout(ctx context.Context, profile, userAgent string, st secrets.Store, fallbackDir string) (bool, error) {
 	confirmed := false
-	rt, err := st.Get(tokens.RefreshItem(profile))
-	if err == nil {
+	if rt := tokens.LiveRefreshToken(st, profile, fallbackDir); rt != "" {
 		gw, gerr := st.Get(tokens.GatewayItem(profile))
 		k, kerr := tokens.LoadDeviceKey(st, profile)
 		if gerr == nil && kerr == nil {
-			if gwclient.New(string(gw), userAgent).Revoke(ctx, gwclient.NewDPoP(k), string(rt)) == nil {
+			if gwclient.New(string(gw), userAgent).Revoke(ctx, gwclient.NewDPoP(k), rt) == nil {
 				confirmed = true
 			}
 		}
-	} else if !errors.Is(err, secrets.ErrNotFound) {
-		return false, err
 	}
 	for _, item := range []string{tokens.RefreshItem(profile), tokens.DeviceKeyItem(profile), tokens.GatewayItem(profile)} {
 		if err := st.Delete(item); err != nil {
 			return confirmed, fmt.Errorf("delete %s from %s: %w", item, st.Location(), err)
 		}
+	}
+	if err := tokens.ClearFallback(fallbackDir, profile); err != nil {
+		return confirmed, fmt.Errorf("delete the fallback refresh token: %w", err)
 	}
 	return confirmed, nil
 }

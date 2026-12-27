@@ -119,11 +119,67 @@ func (s *SigninFetcher) log(m string) {
 	}
 }
 
+// SigninFallbackDir is where rotated refresh tokens the secret store refused
+// are kept. It is under the configuration directory, never the cache
+// directory, because cache cleaners may delete the cache and this file can hold
+// the only live refresh token.
+func SigninFallbackDir(configDir string) string { return filepath.Join(configDir, "signin") }
+
+func fallbackFile(dir, profile, jkt string) string {
+	return filepath.Join(dir, profile+"-"+jkt+".refresh-token")
+}
+
+func readFallbackFile(p string) string {
+	b, err := os.ReadFile(p)
+	if err != nil || fsutil.CheckPrivateFile(p) != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// LiveRefreshToken returns the profile's current refresh token: the fallback
+// file for the stored device key if there is one (it is newer than the
+// store's), else the store's. "" if signed out.
+func LiveRefreshToken(st secrets.Store, profile, fallbackDir string) string {
+	if fallbackDir != "" {
+		if k, err := LoadDeviceKey(st, profile); err == nil {
+			if rt := readFallbackFile(fallbackFile(fallbackDir, profile, gwclient.NewDPoP(k).Thumbprint())); rt != "" {
+				return rt
+			}
+		}
+	}
+	b, err := st.Get(RefreshItem(profile))
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+// FallbackFiles lists the profile's fallback files (any device key).
+func FallbackFiles(fallbackDir, profile string) []string {
+	if fallbackDir == "" {
+		return nil
+	}
+	m, _ := filepath.Glob(filepath.Join(fallbackDir, profile+"-*.refresh-token"))
+	return m
+}
+
+// ClearFallback deletes every fallback file of the profile.
+func ClearFallback(fallbackDir, profile string) error {
+	var first error
+	for _, f := range FallbackFiles(fallbackDir, profile) {
+		if err := os.Remove(f); err != nil && !errors.Is(err, os.ErrNotExist) && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
 func (s *SigninFetcher) fallbackPath() string {
 	if s.FallbackDir == "" || s.dpop == nil {
 		return ""
 	}
-	return filepath.Join(s.FallbackDir, s.Profile+"-"+s.dpop.Thumbprint()+".refresh-token")
+	return fallbackFile(s.FallbackDir, s.Profile, s.dpop.Thumbprint())
 }
 
 func (s *SigninFetcher) readFallback() string {
@@ -131,11 +187,7 @@ func (s *SigninFetcher) readFallback() string {
 	if p == "" {
 		return ""
 	}
-	b, err := os.ReadFile(p)
-	if err != nil || fsutil.CheckPrivateFile(p) != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(b))
+	return readFallbackFile(p)
 }
 
 func (s *SigninFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse, error) {
@@ -197,7 +249,20 @@ func (s *SigninFetcher) keep(rt string) {
 	if serr == nil {
 		s.unstored = ""
 		if fb != "" {
-			_ = os.Remove(fb)
+			if err := os.Remove(fb); err != nil && !errors.Is(err, os.ErrNotExist) {
+				// The file would win over the store next time with a spent token:
+				// keep it current instead.
+				werr := fsutil.WriteFileAtomic(fb, []byte(rt), 0o600)
+				if werr != nil { // the directory may be read-only: rewrite the file in place
+					werr = os.WriteFile(fb, []byte(rt), 0o600)
+				}
+				if werr != nil {
+					s.unstored = rt
+					s.log("could not remove or update " + fb + " (" + err.Error() + "); delete it by hand, then run `acog login` if refreshes fail")
+				} else {
+					s.log("could not remove " + fb + " (" + err.Error() + "); kept it current instead")
+				}
+			}
 		}
 		return
 	}

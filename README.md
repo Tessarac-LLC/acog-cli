@@ -109,7 +109,8 @@ readable only by you.
 | Credential | Where |
 |---|---|
 | sign-in refresh token and device key | the OS credential store: macOS login keychain, Windows Credential Manager, or the Linux Secret Service. Where none is reachable (a headless Linux host), owner-only files; `acog status` says which. |
-| the proxy's local key | the same, or a file you name with `--local-key-file` (sidecars) |
+| a refresh token the credential store refused to save | an owner-only file in `signin/` under the configuration directory, used until the store works again and deleted by `acog logout`; `acog status` shows it |
+| the proxy's local key | the same as the sign-in, or a file you name with `--local-key-file` (sidecars) |
 | a registered host key | an owner-only file in the configuration directory, replaced daily |
 | cached access tokens | owner-only files in the cache directory, valid for at most 15 minutes |
 

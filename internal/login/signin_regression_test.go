@@ -291,13 +291,25 @@ func TestPartialLoginWriteNeverPairsWithOldGateway(t *testing.T) {
 				t.Fatal("login reported success despite a failed write")
 			}
 			reqs := func() int { return fakegw.Get(e.gw, func(s *fakegw.Server) int { return s.TokenRequests }) }
-			before := reqs()
+			reqsB := func() int { return fakegw.Get(gwB, func(s *fakegw.Server) int { return s.TokenRequests }) }
+			// round-3 finding 10: the new grant that could not be stored is ended
+			for _, id := range gwB.GrantIDs() {
+				if !gwB.GrantRevoked(id) {
+					t.Fatal("the new grant was left live after a failed store")
+				}
+			}
+			before, beforeB := reqs(), reqsB()
 			f := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
 			if _, err := f.Fetch(context.Background()); err == nil {
 				t.Fatal("the half-written profile still refreshes against gateway A")
 			}
 			if reqs() != before {
 				t.Fatal("gateway A was sent gateway B's credentials")
+			}
+			fB := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: gwclient.New(gwB.GatewayURL(), "t")}
+			_, _ = fB.Fetch(context.Background())
+			if reqsB() != beforeB {
+				t.Fatal("gateway B was sent gateway A's credentials")
 			}
 		})
 	}
@@ -356,5 +368,83 @@ func TestUnstoredTokenDroppedOnReLogin(t *testing.T) {
 	e.login(t)
 	if _, err := f.Fetch(context.Background()); err != nil {
 		t.Fatalf("process kept the old sign-in's token after re-login: %v", err)
+	}
+}
+
+// Round-3 findings 1 and 4: logout revokes with the LIVE token from the
+// fallback file and deletes the file; a fallback file that cannot be removed
+// is kept current, so no process re-presents a spent token.
+func TestLogoutUsesAndDeletesFallbackToken(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	e.gw.Set(func(s *fakegw.Server) { s.LostResponseWindow = -1 })
+	fs := &flakyStore{Store: e.store, fail: true}
+	fb := t.TempDir()
+	f := &tokens.SigninFetcher{Profile: "p", Store: fs, Client: e.cl, FallbackDir: fb}
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	files := tokens.FallbackFiles(fb, "p")
+	if len(files) != 1 {
+		t.Fatalf("fallback files %v", files)
+	}
+	live, _ := os.ReadFile(files[0])
+	ok, err := Logout(context.Background(), "p", "t", e.store, fb)
+	if err != nil || !ok {
+		t.Fatalf("logout: %v %v", ok, err)
+	}
+	if got := fakegw.Get(e.gw, func(s *fakegw.Server) string { return s.LastRevoked }); got != string(live) {
+		t.Fatal("logout revoked a stale refresh token instead of the live one")
+	}
+	if left := tokens.FallbackFiles(fb, "p"); len(left) != 0 {
+		t.Fatalf("live refresh token left on disk after logout: %v", left)
+	}
+	if _, err := e.store.Get(tokens.GatewayItem("p")); err == nil {
+		t.Fatal("gateway binding left after logout")
+	}
+}
+
+func TestUnremovableFallbackKeptCurrent(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	e.gw.Set(func(s *fakegw.Server) { s.LostResponseWindow = -1 })
+	fs := &flakyStore{Store: e.store, fail: true}
+	fb := t.TempDir()
+	proc := func() *tokens.SigninFetcher {
+		return &tokens.SigninFetcher{Profile: "p", Store: fs, Client: e.cl, FallbackDir: fb}
+	}
+	if _, err := proc().Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fs.mu.Lock()
+	fs.fail = false
+	fs.mu.Unlock()
+	if err := os.Chmod(fb, 0o500); err != nil { // the file cannot be removed now
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(fb, 0o700) })
+	for i := 0; i < 3; i++ { // separate processes: each reads the file first
+		if _, err := proc().Fetch(context.Background()); err != nil {
+			t.Fatalf("process %d: %v", i, err)
+		}
+	}
+	for _, id := range e.gw.GrantIDs() {
+		if e.gw.GrantRevoked(id) {
+			t.Fatal("a stale fallback file caused refresh-token reuse")
+		}
+	}
+}
+
+// Round-3 finding 6 (M12): a fallback file readable by others is ignored.
+func TestLooseFallbackFileIgnored(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	fb := t.TempDir()
+	k, _ := tokens.LoadDeviceKey(e.store, "p")
+	p := filepath.Join(fb, "p-"+gwclient.NewDPoP(k).Thumbprint()+".refresh-token")
+	_ = os.WriteFile(p, []byte("acog_grt_planted"), 0o644)
+	_ = os.Chmod(p, 0o644)
+	if got := tokens.LiveRefreshToken(e.store, "p", fb); got == "acog_grt_planted" {
+		t.Fatal("a world-readable fallback file was trusted")
 	}
 }
