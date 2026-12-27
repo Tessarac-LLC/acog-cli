@@ -158,31 +158,42 @@ job:
 ## Kubernetes sidecar
 
 Project a service-account token with the ACOG audience and run the proxy beside the
-app. Keep the local key in a Secret mounted with mode 0400.
+app. Put the local key in a Secret and mount it with `defaultMode: 0440` and the
+pod's `fsGroup`: the proxy accepts a key file that others cannot read and the group
+cannot write, owned by its user or by one of its groups, as Kubernetes mounts it
+(a symlink to the file). It refuses a world-readable or group-writable file.
 
 ```yaml
-volumes:
-  - name: acog-token
-    projected:
-      sources:
-        - serviceAccountToken:
-            audience: https://acog.tessarac.com/gateway/o/org_…
-            expirationSeconds: 3600
-            path: token
-containers:
-  - name: acog
-    image: <acog image>
-    args: ["proxy", "--source", "k8s:/var/run/secrets/acog/token",
-           "--local-key-file", "/etc/acog/local-key"]
-    env:
-      - {name: ACOG_GATEWAY_URL, value: https://acog.tessarac.com/gateway}
-      - {name: ACOG_ORGANIZATION_ID, value: org_…}
-      - {name: ACOG_FEDERATION_RULE_ID, value: fdr_…}
-    volumeMounts:
-      - {name: acog-token, mountPath: /var/run/secrets/acog}
+spec:
+  securityContext:
+    runAsNonRoot: true
+    fsGroup: 65532
+  volumes:
+    - name: acog-token
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: https://acog.tessarac.com/gateway/o/org_…
+              expirationSeconds: 3600
+              path: token
+    - name: acog-local-key
+      secret:
+        secretName: acog-local-key        # key: local-key (32+ random characters)
+        defaultMode: 0440
+  containers:
+    - name: acog
+      image: docker.io/tessarac/acog:<version>
+      args: ["proxy", "--source", "k8s:/var/run/secrets/acog/token",
+             "--local-key-file", "/etc/acog/local-key",
+             "--rule", "fdr_…", "--org", "org_…",
+             "--gateway", "https://acog.tessarac.com/gateway"]
+      volumeMounts:
+        - {name: acog-token, mountPath: /var/run/secrets/acog, readOnly: true}
+        - {name: acog-local-key, mountPath: /etc/acog, readOnly: true}
 ```
 
-The app then uses `http://127.0.0.1:18787` with the local key.
+The app container uses `http://127.0.0.1:18787` with the same Secret value as its API
+key. Inside a pod, loopback TCP is private to the pod.
 
 ## Hosts with no platform identity (on-prem VMs)
 

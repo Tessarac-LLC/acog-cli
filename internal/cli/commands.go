@@ -16,7 +16,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
-	"github.com/Tessarac-LLC/acog-cli/internal/fsutil"
 	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
 	"github.com/Tessarac-LLC/acog-cli/internal/jose"
 	"github.com/Tessarac-LLC/acog-cli/internal/lock"
@@ -286,13 +285,11 @@ const proxyKeyPrefix = "acogproxy_"
 // localProxyKey returns the stable local key, creating it once.
 func (a *App) localProxyKey(name, file string) (string, error) {
 	if file != "" {
-		b, err := os.ReadFile(file)
-		if err != nil {
+		if err := checkLocalKeyFile(file); err != nil {
 			return "", err
 		}
-		// Unix: owner-only mode required. Windows: file modes do not apply;
-		// keep the file under your user profile, whose ACL is private.
-		if err := fsutil.CheckPrivateFile(file); err != nil {
+		b, err := os.ReadFile(file)
+		if err != nil {
 			return "", err
 		}
 		k := strings.TrimSpace(string(b))

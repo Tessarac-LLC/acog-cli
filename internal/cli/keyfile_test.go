@@ -1,0 +1,91 @@
+package cli
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestKeyFilePolicy(t *testing.T) {
+	const me, other, myGID, fsGroup, otherGID = 1000, 2000, 1000, 3000, 4000
+	groups := []uint32{myGID, fsGroup}
+	cases := []struct {
+		name     string
+		mode     os.FileMode
+		uid, gid uint32
+		ok       bool
+	}{
+		{"0600 own", 0o600, me, myGID, true},
+		{"0400 own", 0o400, me, myGID, true},
+		{"0440 fsGroup Secret (root-owned)", 0o440, 0, fsGroup, true},
+		{"0640 fsGroup", 0o640, 0, fsGroup, true},
+		{"0644 world-readable", 0o644, me, myGID, false},
+		{"0604 world-readable", 0o604, me, myGID, false},
+		{"0601 world bit", 0o601, me, myGID, false},
+		{"0660 group-writable", 0o660, me, myGID, false},
+		{"0620 group-writable", 0o620, 0, fsGroup, false},
+		{"0600 another user's file", 0o600, other, otherGID, false},
+		{"0440 another user's group", 0o440, other, otherGID, false},
+	}
+	for _, c := range cases {
+		err := keyFilePolicy("/k", c.mode, c.uid, c.gid, me, groups)
+		if (err == nil) != c.ok {
+			t.Errorf("%s: err=%v", c.name, err)
+		}
+		if err != nil && !strings.Contains(err.Error(), "mode 0") {
+			t.Errorf("%s: error does not name the mode: %v", c.name, err)
+		}
+	}
+}
+
+func TestLocalKeyFileModesOnDisk(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes do not apply on Windows")
+	}
+	h := newHarness(t)
+	h.configure(t)
+	key := strings.Repeat("k", 40)
+	dir := t.TempDir()
+	write := func(name string, mode os.FileMode) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(key), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	show := func(p string) (int, string, string) {
+		return h.run(t, "", "proxy", "--local-key-file", p, "--show-key")
+	}
+
+	for name, mode := range map[string]os.FileMode{"world": 0o644, "groupw": 0o660} {
+		code, _, errOut := show(write(name, mode))
+		if code == 0 || !strings.Contains(errOut, "has mode") {
+			t.Errorf("%04o accepted: %d %s", mode, code, errOut)
+		}
+	}
+	if code, out, e := show(write("own", 0o600)); code != 0 || strings.TrimSpace(out) != key {
+		t.Fatalf("0600 refused: %d %s", code, e)
+	}
+	// A Secret mount: ..data/<key> is the file, <key> a symlink to it, mode 0440.
+	target := write("secret-data", 0o440)
+	link := filepath.Join(dir, "local-key")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, e := show(link); code != 0 || strings.TrimSpace(out) != key {
+		t.Fatalf("0440 behind a symlink refused: %d %s", code, e)
+	}
+	if code, _, e := show(dir); code == 0 || !strings.Contains(e, "not a regular file") {
+		t.Fatalf("a directory accepted: %s", e)
+	}
+	dangling := filepath.Join(dir, "dangling")
+	_ = os.Symlink(filepath.Join(dir, "nope"), dangling)
+	if code, _, _ := show(dangling); code == 0 {
+		t.Fatal("dangling symlink accepted")
+	}
+}

@@ -336,24 +336,6 @@ func TestTokenDeadline(t *testing.T) {
 	}
 }
 
-func TestLocalKeyFileMustBeOwnerOnly(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("file modes do not apply on Windows")
-	}
-	h := newHarness(t)
-	h.configure(t)
-	p := filepath.Join(t.TempDir(), "k")
-	_ = os.WriteFile(p, []byte(strings.Repeat("k", 40)), 0o644)
-	code, _, errOut := h.run(t, "", "proxy", "--local-key-file", p, "--show-key")
-	if code == 0 || !strings.Contains(errOut, "chmod 600") {
-		t.Fatalf("world-readable key file accepted: %d %s", code, errOut)
-	}
-	_ = os.Chmod(p, 0o600)
-	if code, out, _ := h.run(t, "", "proxy", "--local-key-file", p, "--show-key"); code != 0 || strings.TrimSpace(out) != strings.Repeat("k", 40) {
-		t.Fatalf("0600 key file refused: %d %q", code, out)
-	}
-}
-
 func TestEnrollRolloverTakesProfileLock(t *testing.T) {
 	h := newHarness(t)
 	h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default")

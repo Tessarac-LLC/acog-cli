@@ -1,6 +1,6 @@
 # acog release: binaries for macOS, Linux and Windows (amd64 + arm64), archives,
 # .deb/.rpm packages, a SHA-256 checksum file, a Homebrew cask pushed to
-# Tessarac-LLC/homebrew-acog, and winget manifests that are generated but NOT
+# Tessarac-LLC/homebrew-tap, and winget manifests that are generated but NOT
 # submitted (skip_upload: true; submission needs the owner's approval).
 #
 # Every archive, package and the checksum file get a cosign keyless signature
@@ -121,7 +121,7 @@ homebrew_casks:
     ids: [acog]
     repository:
       owner: Tessarac-LLC
-      name: homebrew-acog
+      name: homebrew-tap
       branch: main
       token: "{{ .Env.TAP_GITHUB_TOKEN }}"
     directory: Casks

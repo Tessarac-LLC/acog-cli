@@ -20,7 +20,7 @@ keys keep working; `acog` is an alternative to them.
 macOS (Homebrew):
 
 ```bash
-brew install tessarac-llc/acog/acog
+brew install --cask tessarac-llc/tap/acog
 ```
 
 Debian and Ubuntu, Fedora and RHEL: download the `.deb` or `.rpm` for your

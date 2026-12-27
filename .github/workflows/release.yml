@@ -4,7 +4,7 @@
 #                .deb/.rpm, checksums, signatures and provenance. No Homebrew
 #                update, no container image.
 #   vX.Y.Z       release (from main only): the above, plus the Homebrew cask
-#                pushed to Tessarac-LLC/homebrew-acog and the container image
+#                pushed to Tessarac-LLC/homebrew-tap and the container image
 #                docker.io/tessarac/acog tagged <sha8>, X.Y.Z and (when it is
 #                the highest version) latest.
 #
@@ -115,7 +115,7 @@ jobs:
           app-id: ${{ vars.CI_APP_ID }}
           private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: homebrew-acog
+          repositories: homebrew-tap
           permission-contents: write
       - name: goreleaser release
         env:
