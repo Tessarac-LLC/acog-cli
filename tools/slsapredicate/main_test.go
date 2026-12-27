@@ -11,7 +11,7 @@ func TestPredicate(t *testing.T) {
 		"GITHUB_SERVER_URL": "https://github.com", "GITHUB_REPOSITORY": "Tessarac-LLC/acog-cli",
 		"GITHUB_REF": "refs/tags/v0.1.0", "GITHUB_SHA": "abc123",
 		"GITHUB_WORKFLOW_REF": "Tessarac-LLC/acog-cli/.github/workflows/ci.yml@refs/tags/v0.1.0",
-		"GITHUB_RUN_ID": "9", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "push",
+		"GITHUB_RUN_ID":       "9", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_EVENT_NAME": "push",
 		"GITHUB_REPOSITORY_ID": "1", "GITHUB_REPOSITORY_OWNER_ID": "2", "STARTED_ON": "2026-12-26T10:00:00Z",
 	}
 	p, err := build(func(k string) string { return vals[k] }, time.Date(2026, 12, 26, 10, 5, 0, 0, time.UTC))
