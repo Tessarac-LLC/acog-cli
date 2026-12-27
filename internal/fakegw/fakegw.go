@@ -90,6 +90,10 @@ type Server struct {
 	// Retry-After in seconds (0 for none). VerifyCalls counts verify requests.
 	VerifyBusy  []Busy
 	VerifyCalls int
+	// BusyAfterUse makes the next busy answer also use up the login's code,
+	// as when the identity service accepted it but the gateway failed to
+	// record that (codes are single use).
+	BusyAfterUse bool
 	// NoEmailLogin models a gateway without email sign-in (self-host): every
 	// address gets sso_required.
 	NoEmailLogin bool
@@ -758,6 +762,10 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 	if len(s.VerifyBusy) > 0 {
 		b := s.VerifyBusy[0]
 		s.VerifyBusy = s.VerifyBusy[1:]
+		if l := s.logins[in.LoginID]; l != nil && s.BusyAfterUse {
+			s.BusyAfterUse = false
+			l.code = "used-up"
+		}
 		if b.RetryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.Itoa(b.RetryAfter))
 		}

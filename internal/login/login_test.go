@@ -209,6 +209,27 @@ func TestVerifyBusyBacksOffAndRetriesSameCode(t *testing.T) {
 	}
 }
 
+// If the code was used up during a busy answer, the retry is refused like a
+// wrong code; the CLI then says a new code is needed rather than inviting the
+// same code again.
+func TestVerifyBusyCodeUsedUpPointsAtNewCode(t *testing.T) {
+	e := setup(t)
+	e.gw.AddAccount(devEmail, singleOrg())
+	e.gw.VerifyBusy = []fakegw.Busy{{Status: 503}}
+	e.gw.BusyAfterUse = true
+	var sleeps []time.Duration
+	var o out
+	opts := Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &o,
+		In: &terminal{answers: []func() string{mailed(e.gw, devEmail)}}}
+	opts.sleep = noWait(&sleeps, nil)
+	if _, err := Login(context.Background(), opts); err == nil {
+		t.Fatal("signed in with a used-up code")
+	}
+	if !strings.Contains(o.String(), "press Ctrl-C and run `acog login` again for a new code") {
+		t.Fatalf("no new-code hint:\n%s", o.String())
+	}
+}
+
 // Without Retry-After the waits are 5, 10, 20, 40, then 60 s at most; the CLI
 // gives up once about two minutes would be spent.
 func TestVerifyBusyGivesUpAfterAboutTwoMinutes(t *testing.T) {
