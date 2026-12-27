@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestKeyFilePolicy(t *testing.T) {
@@ -87,5 +88,26 @@ func TestLocalKeyFileModesOnDisk(t *testing.T) {
 	_ = os.Symlink(filepath.Join(dir, "nope"), dangling)
 	if code, _, _ := show(dangling); code == 0 {
 		t.Fatal("dangling symlink accepted")
+	}
+}
+
+// A FIFO behind the key path must be refused, not block the proxy.
+func TestLocalKeyFileRefusesFIFO(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no FIFOs")
+	}
+	p := filepath.Join(t.TempDir(), "fifo")
+	if err := mkfifo(p); err != nil {
+		t.Skip("mkfifo unavailable: ", err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := readLocalKeyFile(p); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("FIFO: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("reading a FIFO key path blocked")
 	}
 }

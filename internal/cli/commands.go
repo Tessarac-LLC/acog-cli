@@ -285,10 +285,7 @@ const proxyKeyPrefix = "acogproxy_"
 // localProxyKey returns the stable local key, creating it once.
 func (a *App) localProxyKey(name, file string) (string, error) {
 	if file != "" {
-		if err := checkLocalKeyFile(file); err != nil {
-			return "", err
-		}
-		b, err := os.ReadFile(file)
+		b, err := readLocalKeyFile(file)
 		if err != nil {
 			return "", err
 		}
