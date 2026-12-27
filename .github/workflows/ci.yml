@@ -110,6 +110,17 @@ jobs:
         env:
           ACOG_SECRET_STORE: file
         run: go test -count=1 ./...
+      # The release's Homebrew formula, written for this commit and built from
+      # a source archive of it the way GoReleaser makes one.
+      - name: Homebrew formula (style, audit, install, test)
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/acog_0.0.0_source.tar.gz"
+          git archive --format=tar.gz --prefix=acog-0.0.0/ -o "$src" HEAD
+          sha="$(shasum -a 256 "$src" | cut -d' ' -f1)"
+          date="$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd)"
+          sh ci/brew-formula.sh v0.0.0 "$sha" "$(git rev-parse HEAD)" "$date" > "$RUNNER_TEMP/acog.rb"
+          ci/check-formula.sh "$RUNNER_TEMP/acog.rb" "$src"
 
   release-config:
     name: release-config
@@ -132,13 +143,20 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: license headers
         run: sh ci/check-headers.sh
-      - name: goreleaser check and snapshot build (no signing, nothing published)
+      # Both macOS paths: without the signing secrets (no darwin build, no
+      # cask) and with them (darwin archives and the cask; notarizing skipped).
+      - name: goreleaser check and snapshot builds (no signing, nothing published)
         env:
           TAP_GITHUB_TOKEN: unused
         run: |
           goreleaser check
-          goreleaser release --snapshot --clean --skip=publish,sign
+          goreleaser release --snapshot --clean --skip=publish,sign,homebrew
+          for f in dist/*darwin*; do
+            [ -e "$f" ] && { echo "::error::darwin built without signing secrets: $f"; exit 1; }
+          done
           ls -l dist
+          MACOS_SIGN_P12=placeholder goreleaser release --snapshot --clean --skip=publish,sign,notarize
+          ls dist/*_darwin_*.tar.gz dist/homebrew/Casks/acog.rb
 
   image:
     name: image (build and scan, not pushed)

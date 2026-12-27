@@ -20,11 +20,14 @@ keys keep working; `acog` is an alternative to them.
 macOS (Homebrew):
 
 ```bash
-brew install --cask tessarac-llc/tap/acog
+brew install tessarac-llc/tap/acog
 ```
 
-The macOS binary is signed with Tessarac's Developer ID and notarized by Apple, so
-Gatekeeper checks it like any other download.
+Homebrew builds `acog` on your Mac from the release's signed source archive (it
+installs Go for the build if needed; that takes about a minute). The result is the
+same program, with the same version and commit, as the release binaries. Upgrade with
+`brew upgrade acog`. Homebrew 7 asks you to trust the formula the first time; it
+comes from Tessarac's tap, [Tessarac-LLC/homebrew-tap](https://github.com/Tessarac-LLC/homebrew-tap).
 
 Debian and Ubuntu, Fedora and RHEL: download the `.deb` or `.rpm` for your
 architecture from the [latest release](https://github.com/Tessarac-LLC/acog-cli/releases/latest)
@@ -123,7 +126,7 @@ other programs you run can read keychain items created this way. See
 
 ## Verifying a release
 
-Every archive, package and checksum file on a release has a
+Every archive, package, source archive and checksum file on a release has a
 [Sigstore](https://www.sigstore.dev/) signature bundle (`<file>.sigstore.json`) and a
 SLSA provenance attestation (`<file>.provenance.sigstore.json`), both signed by this
 repository's release workflow. With [cosign](https://github.com/sigstore/cosign) 3.0 or
@@ -150,8 +153,8 @@ cosign verify-attestation docker.io/tessarac/acog:${v} --type slsaprovenance1 \
 ```
 
 The provenance is produced by the release workflow on GitHub-hosted runners (SLSA
-Build Level 2). The macOS binaries are not notarized; the Homebrew cask removes the
-quarantine flag from the binary after checking it against the cask's SHA-256.
+Build Level 2). The Homebrew formula pins the source archive by its SHA-256, the same
+hash that is in the signed checksum file.
 
 ## Building and testing
 
