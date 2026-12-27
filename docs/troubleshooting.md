@@ -18,11 +18,11 @@ Text in angle brackets (`<…>`) stands for a value in the real message.
 | `Code from the email:` | Type the 6-digit code from the email. Spaces and dashes are ignored. |
 | `The code is the 6 digits in the email.` | What you typed was not a code. Type the 6 digits. |
 | `That code is wrong or has expired.` | Type the code again, or the newest one if you asked for several. Codes last 10 minutes. |
-| `too many wrong codes: run `acog login` again for a new code` | Five codes were refused, so this sign-in attempt has ended. Run `acog login` again; a new code is emailed. |
+| `too many wrong codes: run `acog login` again for a new code` | Five codes were refused (emailed and authenticator codes count together), so this sign-in attempt has ended. Run `acog login` again; a new code is emailed. |
 | `Code from your authenticator app:` | Your account has a second factor. Type the current 6-digit code from your authenticator app. |
 | `The authenticator code is 6 digits.` | What you typed was not an authenticator code. |
 | `That authenticator code was not accepted.` | The code was wrong or had already rolled over. Check that your device's clock is correct, then type the current code. |
-| `too many wrong authenticator codes: run `acog login` again` | Three authenticator codes were refused. Run `acog login` again. |
+| `no code entered: run `acog login` again` | Five answers in a row were not codes. |
 | `Your account belongs to more than one organization:` followed by a numbered list and `Organization [1-<n>]:` | Type the number (or the `org_…` id) of the organization to use the gateway with. Organizations listed without a number cannot be used here; the reason follows the name. Pass `--org org_…` (or set it in the profile) to skip the question. |
 | `Type a number from the list.` | The answer was not one of the numbers shown. |
 | `no organization chosen` | Three answers in a row did not pick an organization. |

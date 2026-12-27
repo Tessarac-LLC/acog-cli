@@ -673,8 +673,12 @@ func (s *Server) DeviceKeyStorage() string {
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, v any) bool {
-	if r.Method != http.MethodPost || !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		oauthErr(w, 400, "invalid_request", "POST application/json only")
+	if r.Method != http.MethodPost {
+		oauthErr(w, 405, "invalid_request", "POST only")
+		return false
+	}
+	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		oauthErr(w, 415, "invalid_request", "application/json only")
 		return false
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(v); err != nil {
@@ -732,14 +736,31 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// One description for a wrong code, an expired code and an unknown email
+	// (no enumeration); wrong email and authenticator codes share 5 attempts,
+	// after which the login is dead.
+	const generic, tooMany = "the code is wrong or has expired", "too many attempts; request a new code"
+	refuse := func(l *emailLogin) {
+		if l != nil {
+			l.wrong++
+			if l.wrong >= 5 {
+				oauthErr(w, 400, "invalid_grant", tooMany)
+				return
+			}
+		}
+		oauthErr(w, 400, "invalid_grant", generic)
+	}
 	l := s.logins[in.LoginID]
-	if l == nil || l.used || !s.Now().Before(l.expires) || l.wrong >= 5 {
-		oauthErr(w, 400, "invalid_grant", "the code is wrong or has expired")
+	if l != nil && l.wrong >= 5 {
+		oauthErr(w, 400, "invalid_grant", tooMany)
+		return
+	}
+	if l == nil || l.used || !s.Now().Before(l.expires) {
+		oauthErr(w, 400, "invalid_grant", generic)
 		return
 	}
 	if l.code == "" || subtle.ConstantTimeCompare([]byte(in.Code), []byte(l.code)) != 1 {
-		l.wrong++
-		oauthErr(w, 400, "invalid_grant", "the code is wrong or has expired")
+		refuse(l)
 		return
 	}
 	acct := s.Accounts[l.email]
@@ -753,8 +774,7 @@ func (s *Server) handleLoginVerify(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if in.TOTPCode != acct.TOTP {
-			l.wrong++
-			oauthErr(w, 400, "invalid_grant", "the authenticator code is wrong")
+			refuse(l)
 			return
 		}
 	}

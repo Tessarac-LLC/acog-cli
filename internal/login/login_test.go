@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -190,8 +192,8 @@ func TestUnknownEmailIndistinguishableAndAttemptsCapped(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "too many wrong codes") {
 		t.Fatalf("want too many wrong codes, got %v", err)
 	}
-	if strings.Count(unknown.String(), "Code from the email: ") != maxCodeTries {
-		t.Fatalf("asked %d times, want %d", strings.Count(unknown.String(), "Code from the email: "), maxCodeTries)
+	if strings.Count(unknown.String(), "Code from the email: ") != maxWrong {
+		t.Fatalf("asked %d times, want %d", strings.Count(unknown.String(), "Code from the email: "), maxWrong)
 	}
 	first := func(s string) string { return strings.SplitN(s, "\n", 2)[0] }
 	if strings.ReplaceAll(first(known.String()), devEmail, "X") != strings.ReplaceAll(first(unknown.String()), "nobody@example.com", "X") {
@@ -219,15 +221,43 @@ func TestSecondFactorAsked(t *testing.T) {
 	}
 }
 
-func TestSecondFactorAttemptsCapped(t *testing.T) {
+// Wrong email and authenticator codes share the gateway's 5 attempts.
+func TestWrongAnswersShareOneBudget(t *testing.T) {
 	e := setup(t)
 	a := singleOrg()
 	a.TOTP = "246810"
 	e.gw.AddAccount(devEmail, a)
-	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: io.Discard,
-		In: &terminal{answers: []func() string{mailed(e.gw, devEmail), typed("111111"), typed("222222"), typed("333333"), typed("444444")}}})
-	if err == nil || !strings.Contains(err.Error(), "too many wrong authenticator codes") {
+	var o out
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: &o,
+		In: &terminal{answers: []func() string{typed("000000"), mailed(e.gw, devEmail),
+			typed("111111"), typed("222222"), typed("333333"), typed("444444"), typed("246810")}}})
+	if err == nil || err.Error() != "too many wrong codes: run `acog login` again for a new code" {
 		t.Fatalf("got %v", err)
+	}
+	if n := strings.Count(o.String(), "Code from your authenticator app: "); n != 4 {
+		t.Fatalf("asked for %d authenticator codes, want 4 (1 wrong email code + 4 wrong = 5):\n%s", n, o.String())
+	}
+}
+
+// The gateway's own "too many attempts" ends the login at once, even when
+// this CLI has counted fewer refusals (for example after a resumed attempt).
+func TestGatewayTooManyAttemptsStopsAtOnce(t *testing.T) {
+	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/login/email") {
+			_, _ = io.WriteString(w, `{"login_id":"lgn_x","expires_in":600}`)
+			return
+		}
+		w.WriteHeader(400)
+		_, _ = io.WriteString(w, `{"error":"invalid_grant","error_description":"too many attempts; request a new code"}`)
+	}))
+	defer gw.Close()
+	st := secrets.Files{Dir: t.TempDir()}
+	var o out
+	_, err := Login(context.Background(), Options{Profile: "p", Client: gwclient.New(gw.URL, "t"), Store: st, Email: devEmail, Out: &o,
+		In: &terminal{answers: []func() string{typed("123456"), typed("654321")}}})
+	if err == nil || !strings.Contains(err.Error(), "too many wrong codes") || strings.Count(o.String(), "Code from the email: ") != 1 {
+		t.Fatalf("err %v; output:\n%s", err, o.String())
 	}
 }
 
@@ -235,7 +265,7 @@ func threeOrgs() *fakegw.Account {
 	return &fakegw.Account{Memberships: []fakegw.Membership{
 		{OrgID: "org_a", OrgName: "Alpha", CanUse: true},
 		{OrgID: "org_b", OrgName: "Beta", CanUse: true},
-		{OrgID: "org_c", OrgName: "Gamma", CanUse: false, Reason: "gateway access not enabled"},
+		{OrgID: "org_c", OrgName: "Gamma", CanUse: false, Reason: "You don't have gateway access in this organization"},
 	}}
 }
 
@@ -252,7 +282,7 @@ func TestOrganizationChosen(t *testing.T) {
 		t.Fatalf("signed in to %q, want org_b", got)
 	}
 	text := o.String()
-	for _, want := range []string{"1. Alpha (org_a)", "2. Beta (org_b)", "Gamma (org_c): gateway access not enabled", "Type a number from the list."} {
+	for _, want := range []string{"1. Alpha (org_a)", "2. Beta (org_b)", "Gamma (org_c): You don't have gateway access in this organization", "Type a number from the list."} {
 		if !strings.Contains(text, want) {
 			t.Errorf("output lacks %q:\n%s", want, text)
 		}
@@ -289,11 +319,11 @@ func TestOrganizationGivenButNotUsable(t *testing.T) {
 
 func TestNoUsableOrganization(t *testing.T) {
 	e := setup(t)
-	e.gw.AddAccount(devEmail, &fakegw.Account{Memberships: []fakegw.Membership{{OrgID: "org_c", OrgName: "Gamma\x1b[31m", Reason: "gateway access not enabled"}}})
+	e.gw.AddAccount(devEmail, &fakegw.Account{Memberships: []fakegw.Membership{{OrgID: "org_c", OrgName: "Gamma\x1b[31m", Reason: "You don't have gateway access in this organization"}}})
 	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, Email: devEmail, Out: io.Discard,
 		In: &terminal{answers: []func() string{mailed(e.gw, devEmail)}}})
 	if err == nil || !strings.Contains(err.Error(), "none of your organizations allows gateway access: Gamma") ||
-		!strings.Contains(err.Error(), "gateway access not enabled") {
+		!strings.Contains(err.Error(), "You don't have gateway access in this organization") {
 		t.Fatalf("got %v", err)
 	}
 	if strings.ContainsRune(err.Error(), 0x1b) {

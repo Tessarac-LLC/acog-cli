@@ -59,10 +59,11 @@ type Options struct {
 	sleep func(context.Context, time.Duration) error
 }
 
-// Attempt limits: the gateway allows 5 wrong codes per login.
+// The gateway refuses a login after 5 wrong answers (email and authenticator
+// codes together); maxTypos bounds re-asking after input that is not a code.
 const (
-	maxCodeTries = 5
-	maxTOTPTries = 3
+	maxWrong = 5
+	maxTypos = 5
 )
 
 func withLock(lock func(func() error) error, f func() error) error {
@@ -190,44 +191,35 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 	o.say("If %s has an ACOG account, a 6-digit sign-in code is on its way (valid %d minutes).\n", email, mins)
 
 	req := gwclient.VerifyRequest{LoginID: start.LoginID, OrgID: o.OrgID, KeyStorage: o.Store.Kind()}
-	codeTries, totpTries := 0, 0
-	askCode := func() error {
-		for {
-			if codeTries == maxCodeTries {
-				return errors.New("too many wrong codes: run `acog login` again for a new code")
-			}
-			codeTries++
-			a, err := p.ask("Code from the email: ")
+	// ask reads a code of the allowed lengths, re-asking after a typo; typos
+	// are not sent, so they do not use up the gateway's attempts.
+	ask := func(q, hint string, ok func(int) bool) (string, error) {
+		for typos := 0; typos < maxTypos; typos++ {
+			a, err := p.ask(q)
 			if err != nil {
-				return err
+				return "", err
 			}
-			if c := digits(a); len(c) >= 6 && len(c) <= 10 {
-				req.Code = c
-				return nil
+			if c := digits(a); ok(len(c)) {
+				return c, nil
 			}
-			o.say("The code is the 6 digits in the email.\n")
+			o.say("%s\n", hint)
 		}
+		return "", errors.New("no code entered: run `acog login` again")
 	}
-	askTOTP := func() error {
-		for {
-			if totpTries == maxTOTPTries {
-				return errors.New("too many wrong authenticator codes: run `acog login` again")
-			}
-			totpTries++
-			a, err := p.ask("Code from your authenticator app: ")
-			if err != nil {
-				return err
-			}
-			if c := digits(a); len(c) == 6 || len(c) == 8 {
-				req.TOTPCode = c
-				return nil
-			}
-			o.say("The authenticator code is 6 digits.\n")
-		}
+	askCode := func() (err error) {
+		req.Code, err = ask("Code from the email: ", "The code is the 6 digits in the email.", func(n int) bool { return n >= 6 && n <= 10 })
+		return err
+	}
+	askTOTP := func() (err error) {
+		req.TOTPCode, err = ask("Code from your authenticator app: ", "The authenticator code is 6 digits.", func(n int) bool { return n == 6 || n == 8 })
+		return err
 	}
 	if err := askCode(); err != nil {
 		return nil, err
 	}
+	// The gateway allows maxWrong refused answers per login, email and
+	// authenticator codes together; after that the login is dead.
+	wrong := 0
 	for {
 		t, err := o.Client.VerifyEmailLogin(ctx, dpop, req)
 		if err == nil {
@@ -239,9 +231,6 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 		}
 		switch lr.Err.Code {
 		case "mfa_required":
-			if req.TOTPCode != "" {
-				o.say("That authenticator code was not accepted.\n")
-			}
 			if err := askTOTP(); err != nil {
 				return nil, err
 			}
@@ -255,11 +244,15 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 			o.say("Your organization signs in through its SSO provider. Continuing with device sign-in.\n")
 			return deviceLogin(ctx, o, dpop)
 		case "invalid_grant":
+			wrong++
+			if wrong >= maxWrong || strings.Contains(lr.Err.Description, "too many attempts") {
+				return nil, errors.New("too many wrong codes: run `acog login` again for a new code")
+			}
 			if req.TOTPCode != "" {
-				// The email code was already accepted with this login once the
-				// gateway asked for a second factor; a refusal now is the TOTP.
+				// The gateway asked for a second factor only after accepting the
+				// email code, so a refusal now is the authenticator code (or the
+				// login expired, which the next answer reveals).
 				o.say("That authenticator code was not accepted.\n")
-				req.TOTPCode = ""
 				if err := askTOTP(); err != nil {
 					return nil, err
 				}
