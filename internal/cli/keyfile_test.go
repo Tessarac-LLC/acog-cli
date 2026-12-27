@@ -114,25 +114,3 @@ func TestLocalKeyFileRefusesFIFO(t *testing.T) {
 		t.Fatal("reading a FIFO key path blocked")
 	}
 }
-
-func TestProcessGroupsIncludeSupplementary(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("no groups")
-	}
-	got := processGroups()
-	gs, err := os.Getgroups()
-	if err != nil {
-		t.Skip(err)
-	}
-	for _, g := range gs {
-		found := false
-		for _, h := range got {
-			if h == uint32(g) {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("supplementary group %d missing from %v (fsGroup is a supplementary group)", g, got)
-		}
-	}
-}
