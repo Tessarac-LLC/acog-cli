@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package cli wires the acog commands.
 package cli
 
@@ -43,7 +46,7 @@ type App struct {
 	over        config.Overrides
 }
 
-// targetFlags adds --gateway, --org and --rule (contract C11.3) to a command.
+// targetFlags adds --gateway, --org and --rule to a command.
 func (a *App) targetFlags(c *cobra.Command) {
 	c.Flags().StringVar(&a.over.GatewayURL, "gateway", "", "gateway URL (else ACOG_GATEWAY_URL, the profile, ANTHROPIC_BASE_URL)")
 	c.Flags().StringVar(&a.over.OrgID, "org", "", "organization id org_… (else ACOG_ORGANIZATION_ID, the profile, ANTHROPIC_ORGANIZATION_ID)")

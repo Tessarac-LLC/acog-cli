@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Tessarac
+
 # acog release: binaries for macOS, Linux and Windows (amd64 + arm64), archives,
 # .deb/.rpm packages, a SHA-256 checksum file, a Homebrew cask pushed to
 # Tessarac-LLC/homebrew-tap, and winget manifests that are generated but NOT

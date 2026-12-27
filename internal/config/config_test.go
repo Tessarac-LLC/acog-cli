@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 package config
 
 import (
@@ -76,7 +79,7 @@ func TestSaveIsOwnerOnly(t *testing.T) {
 	}
 }
 
-func TestC11_3Precedence(t *testing.T) {
+func TestOverridePrecedence(t *testing.T) {
 	for _, k := range []string{"ACOG_PROFILE", "ACOG_GATEWAY_URL", "ACOG_ORGANIZATION_ID", "ACOG_FEDERATION_RULE_ID",
 		"ANTHROPIC_BASE_URL", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_FEDERATION_RULE_ID"} {
 		t.Setenv(k, "")

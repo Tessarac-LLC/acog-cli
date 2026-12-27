@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package secrets stores the helper's long-lived secrets: the developer sign-in
 // refresh token, the DPoP device key, and the proxy's local key.
 //
@@ -5,7 +8,7 @@
 // freedesktop Secret Service on Linux, Windows Credential Manager). Where none
 // is reachable (a headless Linux host with no D-Bus session) the helper falls
 // back to owner-only files and says so: the storage location is reported, never
-// silently downgraded (spec §4.5: storage is reported, not enforced).
+// silently downgraded (storage is reported, not enforced).
 //
 // Hardware-backed keys (Secure Enclave, TPM) are not used: on macOS a Secure
 // Enclave key needs a code-signed binary with a keychain-access-group
@@ -36,7 +39,7 @@ type Store interface {
 	Set(item string, value []byte) error
 	Delete(item string) error
 	// Kind is the storage kind reported to the gateway, in the contract's
-	// vocabulary (C7.1): keychain or file. (secure_enclave and tpm are the
+	// vocabulary: keychain or file. (secure_enclave and tpm are the
 	// contract's other values; this helper does not use hardware keys.)
 	Kind() string
 	// Location is a human description of where items are kept.
@@ -45,7 +48,7 @@ type Store interface {
 
 const service = "acog"
 
-// Storage kinds reported to the gateway (contract C7.1).
+// Storage kinds reported to the gateway.
 const (
 	KindKeychain = "keychain"
 	KindFile     = "file"

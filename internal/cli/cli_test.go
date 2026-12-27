@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 package cli
 
 import (
@@ -237,7 +240,7 @@ func TestFederatedSourceNeedsRuleAndOrg(t *testing.T) {
 	}
 }
 
-// Contract C11.3: the console prints `acog token --source <src> --rule … --org …`;
+// The console prints `acog token --source <src> --rule … --org …`;
 // no profile is needed.
 func TestTokenFlagsWithoutProfile(t *testing.T) {
 	h := newHarness(t)
@@ -272,7 +275,7 @@ func TestProxyBusyPortAndRotateKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer squat.Close()
-	// Owner decision (spec §6 as amended): refuse to start, exit non-zero, and
+	// Design decision: refuse to start, exit non-zero, and
 	// name --listen.
 	code, _, errOut := h.run(t, "", "proxy", "--listen", squat.Addr().String())
 	if code == 0 || !strings.Contains(errOut, "not starting") || !strings.Contains(errOut, "--listen") {

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Tessarac
+
 # acog helper image: `acog proxy` as a pod sidecar, or `acog token` / `acog exec`
 # in a job. Static binary on distroless, non-root.
 #

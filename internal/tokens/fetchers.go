@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 package tokens
 
 import (
@@ -17,7 +20,7 @@ import (
 	"github.com/Tessarac-LLC/acog-cli/internal/sources"
 )
 
-// AssertionFetcher exchanges a platform assertion (spec §4.2 grant 1).
+// AssertionFetcher exchanges a platform assertion.
 type AssertionFetcher struct {
 	Source   sources.Source
 	Audience string
@@ -81,7 +84,7 @@ func CheckSigninGateway(st secrets.Store, profile, gateway string) error {
 	return nil
 }
 
-// SigninFetcher refreshes the developer sign-in grant (spec §4.5).
+// SigninFetcher refreshes the developer sign-in grant.
 //
 //   - It runs under the profile lock (Manager), so one process refreshes at a
 //     time, and `acog login` / `logout` take the same lock.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package fsutil writes files the way credentials need: owner-only permissions
 // and an atomic replace (temp file in the same directory, fsync, rename, fsync of
 // the directory), so a crash leaves either the old file or the new one.

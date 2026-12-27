@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package config holds the helper's profiles and the directories it writes to.
 //
 // A profile names one gateway and, for federated sources, the organization and
@@ -142,7 +145,7 @@ func Save(d Dirs, f *File) error {
 	return fsutil.WriteFileAtomic(d.path(), append(b, '\n'), 0o600)
 }
 
-// Overrides are per-command flags (contract C11.3: --gateway, --org, --rule).
+// Overrides are per-command flags (--gateway, --org, --rule).
 type Overrides struct {
 	GatewayURL string
 	OrgID      string
@@ -150,7 +153,7 @@ type Overrides struct {
 }
 
 // Resolve picks the profile name (flag, then ACOG_PROFILE, then the default,
-// then "default") and applies, highest first (contract C11.3, with the
+// then "default") and applies, highest first (with the
 // profile file slotted in as explicit configuration):
 //
 //	gateway: --gateway, ACOG_GATEWAY_URL, profile, ANTHROPIC_BASE_URL, the SaaS default
@@ -258,7 +261,7 @@ func IsLoopbackHost(h string) bool {
 }
 
 // DefaultAudience is the ACOG-minted rule audience for an org:
-// https://<gateway host>/gateway/o/<org_id> (spec §4.1). Rules on the dedicated
+// https://<gateway host>/gateway/o/<org_id>. Rules on the dedicated
 // gateway host use the console host's audience, so it must be configured there.
 func (p Profile) DefaultAudience() string {
 	if p.Audience != "" {

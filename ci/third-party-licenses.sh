@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Tessarac
+
 # Writes THIRD_PARTY_LICENSES.md: the license of every Go module linked into
 # acog on any release platform, plus the Go standard library's. CI runs this
 # and fails if the committed file differs, so the file cannot go stale.

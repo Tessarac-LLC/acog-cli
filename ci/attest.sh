@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Tessarac
+
 # Used by goreleaser's `signs` (see .goreleaser.yaml): write a SLSA v1
 # provenance attestation for one release file, signed keylessly with this
 # workflow's GitHub OIDC identity.

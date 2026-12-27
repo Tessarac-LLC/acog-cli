@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 package tokens
 
 import (
@@ -181,7 +184,7 @@ func TestScenario19_ConcurrentHelpersOneExchange(t *testing.T) {
 	}
 }
 
-// Spec §4.5/§9: a waiter that cannot get the lock within LockWait reads the
+// A waiter that cannot get the lock within LockWait reads the
 // cache the lock holder wrote, and exits non-zero if there is none.
 func TestLockTimeoutReadsCacheOrFails(t *testing.T) {
 	old := LockWait

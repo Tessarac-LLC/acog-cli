@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package lock is an OS advisory file lock (flock on Unix, LockFileEx on
 // Windows) with a bounded wait. One refresher per profile holds it around
-// read-refresh-write (spec §4.5); waiters give up after the deadline and read
+// read-refresh-write; waiters give up after the deadline and read
 // the shared cache instead.
 package lock
 
