@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -102,9 +104,10 @@ func (f *flakyStore) Set(item string, v []byte) error {
 	return f.Store.Set(item, v)
 }
 
-// Red-team finding 2: when the rotated refresh token cannot be stored, the
-// process keeps it in memory and uses it next, so the old (spent) token is
-// never re-presented and the grant is not deleted as reused.
+// Red-team findings 2 and round-2 F4: when the rotated refresh token cannot
+// be stored in the secret store, it goes to the owner-only fallback file, so
+// OTHER acog processes (apiKeyHelper, Codex, SDK callables each run their own)
+// use it next and the spent token is never re-presented.
 func TestRotatedRefreshStoreFailureDoesNotEndGrant(t *testing.T) {
 	e := setup(t)
 	e.login(t)
@@ -112,11 +115,15 @@ func TestRotatedRefreshStoreFailureDoesNotEndGrant(t *testing.T) {
 	// real gateway once 60 s have passed (refreshes come ~240 s apart).
 	e.gw.Set(func(s *fakegw.Server) { s.LostResponseWindow = -1 })
 	fs := &flakyStore{Store: e.store, fail: true}
+	fb := t.TempDir()
 	var logs []string
-	f := &tokens.SigninFetcher{Profile: "p", Store: fs, Client: e.cl, Log: func(s string) { logs = append(logs, s) }}
+	proc := func() *tokens.SigninFetcher { // a fresh fetcher = a separate acog process
+		return &tokens.SigninFetcher{Profile: "p", Store: fs, Client: e.cl, FallbackDir: fb,
+			Log: func(s string) { logs = append(logs, s) }}
+	}
 	for i := 0; i < 3; i++ {
-		if _, err := f.Fetch(context.Background()); err != nil {
-			t.Fatalf("refresh %d: %v", i, err)
+		if _, err := proc().Fetch(context.Background()); err != nil {
+			t.Fatalf("process %d: %v", i, err)
 		}
 	}
 	for _, id := range e.gw.GrantIDs() {
@@ -124,19 +131,94 @@ func TestRotatedRefreshStoreFailureDoesNotEndGrant(t *testing.T) {
 			t.Fatal("a failed keychain write led to refresh-token reuse and the grant was deleted")
 		}
 	}
-	if len(logs) == 0 || !strings.Contains(logs[0], "sign-in ends when it exits") {
-		t.Fatalf("the user was not told: %q", logs)
+	if len(logs) == 0 || !strings.Contains(logs[0], "owner-only file") {
+		t.Fatalf("the user was not told where the token went: %q", logs)
 	}
-	// Once the store works again the in-memory token is persisted.
+	if ents, _ := os.ReadDir(fb); len(ents) != 1 {
+		t.Fatalf("fallback files: %v", ents)
+	} else if fi, _ := os.Stat(filepath.Join(fb, ents[0].Name())); fi.Mode().Perm() != 0o600 {
+		t.Fatalf("fallback file mode %v", fi.Mode().Perm())
+	}
+	// The keychain works again: the next process stores the token there and
+	// removes the fallback file.
 	fs.mu.Lock()
 	fs.fail = false
 	fs.mu.Unlock()
-	if _, err := f.Fetch(context.Background()); err != nil {
+	if _, err := proc().Fetch(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+	if ents, _ := os.ReadDir(fb); len(ents) != 0 {
+		t.Fatalf("fallback file left after the keychain recovered: %v", ents)
 	}
 	g := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
 	if _, err := g.Fetch(context.Background()); err != nil {
-		t.Fatalf("a new process could not continue from the stored token: %v", err)
+		t.Fatalf("a process without the fallback dir could not continue: %v", err)
+	}
+}
+
+// With nowhere to keep it, the process keeps the token in memory and says the
+// sign-in ends at the next refresh by any other process.
+func TestRotatedRefreshNowhereToStoreIsReported(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	fs := &flakyStore{Store: e.store, fail: true}
+	var logs []string
+	f := &tokens.SigninFetcher{Profile: "p", Store: fs, Client: e.cl, Log: func(s string) { logs = append(logs, s) }}
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) == 0 || !strings.Contains(logs[0], "next refresh by any other acog process") {
+		t.Fatalf("not reported: %q", logs)
+	}
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatalf("the same process lost its in-memory token: %v", err)
+	}
+}
+
+// Round-2 F5: a sign-in refresh respects the caller's deadline (Codex kills
+// auth.command at timeout_ms).
+func TestSigninRefreshRespectsDeadline(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	e.gw.Set(func(s *fakegw.Server) { s.ExchangeDelay = 5 * time.Second })
+	f := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
+	ctx, cancel := context.WithTimeout(context.Background(), 3500*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := f.Fetch(ctx)
+	if d := time.Since(start); err == nil || d > 3500*time.Millisecond {
+		t.Fatalf("took %s (err %v), past the 3.5 s deadline", d, err)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel2()
+	start = time.Now()
+	if _, err := f.Fetch(ctx2); err == nil || !strings.Contains(err.Error(), "not enough time") || time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("started a refresh it could not finish: %v after %s", err, time.Since(start))
+	}
+}
+
+// Round-2 F8: re-login to another gateway revokes the old grant at the OLD
+// gateway, never sending its refresh token to the new one.
+func TestReLoginElsewhereRevokesAtOldGateway(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	oldGrant := e.gw.GrantIDs()[0]
+	gwB := fakegw.New()
+	defer gwB.Close()
+	if _, err := Login(context.Background(), Options{Profile: "p", Client: gwclient.New(gwB.GatewayURL(), "t"), Store: e.store,
+		Resource: gwB.GatewayURL(), OpenBrowser: browser(t), Timeout: 10 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if !e.gw.GrantRevoked(oldGrant) {
+		t.Fatal("the replaced grant was not revoked at its own gateway")
+	}
+	for _, id := range gwB.GrantIDs() {
+		if gwB.GrantRevoked(id) {
+			t.Fatal("the new gateway's grant was revoked")
+		}
+	}
+	if got := len(gwB.GrantIDs()); got != 1 {
+		t.Fatalf("gateway B grants %d", got)
 	}
 }
 
@@ -178,5 +260,101 @@ func TestLoginDuringRefreshKeepsNewSignin(t *testing.T) {
 	g := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
 	if _, err := g.Fetch(context.Background()); err != nil {
 		t.Fatalf("the new sign-in is unusable after racing a refresher: %v", err)
+	}
+}
+
+type failItem struct {
+	secrets.Store
+	item string
+}
+
+func (f *failItem) Set(item string, v []byte) error {
+	if strings.HasSuffix(item, f.item) {
+		return errors.New("keychain write failed")
+	}
+	return f.Store.Set(item, v)
+}
+
+// Round-2 F2: a login that fails partway through storing never leaves gateway
+// B's credentials paired with gateway A.
+func TestPartialLoginWriteNeverPairsWithOldGateway(t *testing.T) {
+	for _, failing := range []string{".refresh-token", ".signin-gateway", ".device-key"} {
+		t.Run(failing, func(t *testing.T) {
+			e := setup(t)
+			e.login(t) // signed in to A
+			gwB := fakegw.New()
+			defer gwB.Close()
+			_, err := Login(context.Background(), Options{Profile: "p", Client: gwclient.New(gwB.GatewayURL(), "t"),
+				Store: &failItem{Store: e.store, item: failing}, Resource: gwB.GatewayURL(),
+				OpenBrowser: browser(t), Timeout: 10 * time.Second})
+			if err == nil {
+				t.Fatal("login reported success despite a failed write")
+			}
+			reqs := func() int { return fakegw.Get(e.gw, func(s *fakegw.Server) int { return s.TokenRequests }) }
+			before := reqs()
+			f := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
+			if _, err := f.Fetch(context.Background()); err == nil {
+				t.Fatal("the half-written profile still refreshes against gateway A")
+			}
+			if reqs() != before {
+				t.Fatal("gateway A was sent gateway B's credentials")
+			}
+		})
+	}
+}
+
+// Round-2 F9 (store-retry, dpop-hint).
+func TestStoreRetriesThenSucceedsAndClockHint(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	cs := &countingStore{Store: e.store, failFirst: 2}
+	fb := t.TempDir()
+	f := &tokens.SigninFetcher{Profile: "p", Store: cs, Client: e.cl, FallbackDir: fb}
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := os.ReadDir(fb); len(ents) != 0 {
+		t.Fatal("fell back to a file although a retry succeeded")
+	}
+	// a skewed clock: the gateway refuses the proof's iat
+	e.gw.Set(func(s *fakegw.Server) { s.Now = func() time.Time { return time.Now().Add(5 * time.Minute) } })
+	_, err := f.Fetch(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "system clock") {
+		t.Fatalf("no clock hint: %v", err)
+	}
+}
+
+type countingStore struct {
+	secrets.Store
+	mu        sync.Mutex
+	failFirst int
+}
+
+func (c *countingStore) Set(item string, v []byte) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if strings.HasSuffix(item, ".refresh-token") && c.failFirst > 0 {
+		c.failFirst--
+		return errors.New("busy")
+	}
+	return c.Store.Set(item, v)
+}
+
+// Round-2 F9 (unstored-reset): an in-memory token from an old sign-in is
+// dropped when the user signs in again, so the process follows the new grant.
+func TestUnstoredTokenDroppedOnReLogin(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	fs := &flakyStore{Store: e.store, fail: true}
+	f := &tokens.SigninFetcher{Profile: "p", Store: fs, Client: e.cl} // no fallback dir: memory only
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fs.mu.Lock()
+	fs.fail = false
+	fs.mu.Unlock()
+	e.login(t)
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatalf("process kept the old sign-in's token after re-login: %v", err)
 	}
 }

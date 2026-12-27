@@ -207,3 +207,13 @@ func TestTokenStatusShapes(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenStatusNeedsHTTP200(t *testing.T) {
+	cl := server(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(503)
+		_, _ = w.Write([]byte(`{"status":"active"}`))
+	})
+	if got := cl.TokenStatus(context.Background(), "acog_fat_t"); got != StatusUnavailable {
+		t.Fatalf("a 503 claiming active was read as %s", got)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
@@ -72,6 +73,22 @@ type Manager struct {
 	Now     func() time.Time
 	// Log receives one-line notices (stderr in the CLI). Never a token.
 	Log func(string)
+
+	inproc     sync.Once
+	inprocSema chan struct{} // one refresher per process (the file lock is per open file)
+}
+
+// acquireInProcess waits for this process's own in-flight refresh, so the
+// proxy's concurrent requests share one refresh instead of timing out on the
+// file lock their own process holds.
+func (m *Manager) acquireInProcess(ctx context.Context) (func(), error) {
+	m.inproc.Do(func() { m.inprocSema = make(chan struct{}, 1) })
+	select {
+	case m.inprocSema <- struct{}{}:
+		return func() { <-m.inprocSema }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (m *Manager) now() time.Time {
@@ -125,13 +142,6 @@ func (m *Manager) usable(e *Entry) bool {
 	return e != nil && m.now().Add(PreExpiry).Before(e.ExpiresAt)
 }
 
-// Invalidate drops the cached token if it is still tok (after a 401).
-func (m *Manager) Invalidate(tok string) {
-	if e, _ := m.read(); e != nil && e.Token == tok {
-		_ = os.Remove(m.cachePath())
-	}
-}
-
 // Get returns a valid access token.
 func (m *Manager) Get(ctx context.Context) (string, error) {
 	return m.get(ctx, "")
@@ -172,6 +182,15 @@ func (m *Manager) get(ctx context.Context, bad string) (string, error) {
 		}
 	}
 
+	// Same-process callers wait for the in-flight refresh (bounded by its
+	// FetchBudget); other processes wait on the file lock for at most LockWait.
+	wctx, cancel := context.WithTimeout(ctx, LockWait+FetchBudget)
+	release, err := m.acquireInProcess(wctx)
+	cancel()
+	if err != nil {
+		return "", errors.New("timed out waiting for this process's own token refresh; retry")
+	}
+	defer release()
 	lctx, cancel := context.WithTimeout(ctx, LockWait)
 	l, err := lock.Acquire(lctx, LockPath(m.Dirs, m.Profile))
 	cancel()
@@ -180,7 +199,7 @@ func (m *Manager) get(ctx context.Context, bad string) (string, error) {
 			if e, _ := m.read(); m.usable(e) && e.Token != bad {
 				return e.Token, nil
 			}
-			return "", errors.New("another acog process holds the profile lock and no valid token is cached; retry")
+			return "", errors.New("another acog process is refreshing this profile's token and none is cached yet; retry")
 		}
 		return "", err
 	}

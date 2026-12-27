@@ -347,3 +347,30 @@ func TestRegisteredKeyOnlySignsForItsGateway(t *testing.T) {
 		t.Fatal("a pending key was generated for the wrong gateway")
 	}
 }
+
+// Round-2 F3: if the confirming exchange fails transiently, the pending key is
+// kept (the server may hold it); discarding it would make the next rollover a
+// second child of the same parent and quarantine the lineage.
+func TestTransientConfirmKeepsPendingKey(t *testing.T) {
+	f := newFixture(t)
+	st := f.enroll(t)
+	r := f.regFetcher(f.dirs)
+	f.clk.Add(25 * time.Hour)
+	f.gw.DropNextRollover()
+	_ = r.Rollover(context.Background())
+	f.gw.Set(func(s *fakegw.Server) { s.RefuseRolloverResend = true; s.FailExchanges = 503 })
+	if err := r.Rollover(context.Background()); err == nil {
+		t.Fatal("expected the refusal to surface")
+	}
+	pending := filepath.Join(f.dirs.Config, "registered", "p", "pending.pem")
+	if _, err := os.Stat(pending); err != nil {
+		t.Fatal("pending key discarded after a transient confirmation failure")
+	}
+	f.gw.Set(func(s *fakegw.Server) { s.FailExchanges = 0 })
+	if _, err := r.Fetch(context.Background()); err != nil {
+		t.Fatalf("recovery: %v", err)
+	}
+	if s2, _ := LoadRegState(f.dirs, "p"); s2.Kid != f.gw.LineageCurrentKid(st.LineageID) || f.gw.LineageQuarantined(st.LineageID) {
+		t.Fatal("did not converge on the server's key")
+	}
+}

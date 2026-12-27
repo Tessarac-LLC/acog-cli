@@ -6,14 +6,18 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
 	"github.com/Tessarac-LLC/acog-cli/internal/fakegw"
+	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
 	"github.com/Tessarac-LLC/acog-cli/internal/lock"
 	"github.com/Tessarac-LLC/acog-cli/internal/sources"
 	"github.com/Tessarac-LLC/acog-cli/internal/tokens"
@@ -362,5 +366,72 @@ func TestEnrollRolloverTakesProfileLock(t *testing.T) {
 	l.Release()
 	if code == 0 || !strings.Contains(errOut, "busy") {
 		t.Fatalf("rollover ran without the profile lock: %d %s", code, errOut)
+	}
+}
+
+// Round-2 F1 + F6: enrolment records its gateway; a rollover aimed at any
+// other gateway (flag, env) is refused before anything is sent.
+func TestEnrolRecordsGatewayAndRolloverRefusesOthers(t *testing.T) {
+	h := newHarness(t)
+	h.run(t, "", "configure", "--source", "registered", "--default") // source preset, no gateway
+	t.Setenv("ACOG_GATEWAY_URL", h.gw.GatewayURL())
+	if code, _, e := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-"); code != 0 {
+		t.Fatal(e)
+	}
+	t.Setenv("ACOG_GATEWAY_URL", "")
+	if code, out, e := h.run(t, "", "token"); code != 0 || !strings.HasPrefix(out, "acog_fat_") {
+		t.Fatalf("enrolled gateway not recorded: %d %q %s", code, out, e)
+	}
+	var hits atomic.Int32
+	rogue := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits.Add(1); w.WriteHeader(400) }))
+	defer rogue.Close()
+	code, _, errOut := h.run(t, "", "enroll", "--rollover", "--gateway", rogue.URL)
+	if code == 0 || !strings.Contains(errOut, "enrolled with") || hits.Load() != 0 {
+		t.Fatalf("rollover to another gateway: code %d hits %d %s", code, hits.Load(), errOut)
+	}
+}
+
+// Round-2 F7: logout leaves no usable cached token for the sign-in's gateway.
+func TestLogoutClearsSigninGatewayCache(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	h.run(t, "", "login")
+	if code, _, _ := h.run(t, "", "token"); code != 0 {
+		t.Fatal("token")
+	}
+	if code, _, e := h.run(t, "", "logout", "--gateway", "https://elsewhere.example/gateway"); code != 0 {
+		t.Fatal(e)
+	}
+	if code, out, _ := h.run(t, "", "token"); code == 0 || out != "" {
+		t.Fatalf("a cached token survived logout: %q", out)
+	}
+	ents, _ := os.ReadDir(filepath.Join(h.dirs.State, "tokens"))
+	if len(ents) != 0 {
+		t.Fatalf("token cache files left after logout: %v", ents)
+	}
+}
+
+// Round-2 F11: text from the gateway cannot put escape sequences on the terminal.
+func TestGatewayTextIsSanitized(t *testing.T) {
+	if got := gwclient.Clean("ok\x1b]8;;https://evil.example\x07click\x1b]8;;\x07"); strings.ContainsAny(got, "\x1b\x07") {
+		t.Fatalf("escape sequence kept: %q", got)
+	}
+}
+
+// Round-2 F9 (marker-keychain): a recorded keychain choice is never silently
+// replaced by files when the keychain is unreachable. Only testable where no
+// keychain is reachable (Linux without a D-Bus session, as in CI).
+func TestRecordedKeychainUnavailableFails(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Getenv("DBUS_SESSION_BUS_ADDRESS") != "" {
+		t.Skip("needs a host with no reachable keychain (Linux without a D-Bus session, as in CI)")
+	}
+	h := newHarness(t)
+	t.Setenv("ACOG_SECRET_STORE", "")
+	_ = os.MkdirAll(h.dirs.Config, 0o700)
+	_ = os.WriteFile(filepath.Join(h.dirs.Config, "secret-store"), []byte("keychain\n"), 0o600)
+	h.configure(t)
+	code, _, errOut := h.run(t, "", "token", "--source", "signin")
+	if code == 0 || !strings.Contains(errOut, "OS keychain") {
+		t.Fatalf("fell back silently: %d %s", code, errOut)
 	}
 }

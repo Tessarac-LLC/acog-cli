@@ -5,8 +5,12 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/Tessarac-LLC/acog-cli/internal/fsutil"
 	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
 	"github.com/Tessarac-LLC/acog-cli/internal/jose"
 	"github.com/Tessarac-LLC/acog-cli/internal/secrets"
@@ -83,21 +87,29 @@ func CheckSigninGateway(st secrets.Store, profile, gateway string) error {
 //     time, and `acog login` / `logout` take the same lock.
 //   - The device key is re-read on every refresh, so a long-running process
 //     (acog proxy) follows a new sign-in without restarting.
-//   - The refresh and the store of the rotated token run on a context
-//     detached from the caller's, so a caller's deadline cannot cut a rotation
-//     off between the server rotating and the helper storing.
-//   - The rotated refresh token is stored before anything else; if storing it
-//     fails after retries, it is kept in memory for this process (and used by
-//     its next refresh), and the caller is told the sign-in will end.
+//   - A refresh is started only with enough of the caller's deadline left to
+//     finish it and store the result, and it runs on a context detached from
+//     the caller's, so the caller's deadline cannot cut it off between the
+//     server rotating the token and the helper storing it.
+//   - The rotated refresh token is stored before anything else. If the
+//     secret store refuses it (after retries), it goes to an owner-only
+//     fallback file under the state directory, keyed to the device key, which
+//     every acog process reads first; only if that fails too is the sign-in
+//     reported as ending.
 type SigninFetcher struct {
 	Profile string
 	Store   secrets.Store
 	Client  *gwclient.Client
 	Log     func(string)
+	// FallbackDir holds rotated refresh tokens the secret store refused.
+	FallbackDir string
 
 	dpop     *gwclient.DPoP
-	unstored string // rotated refresh token that could not be stored
+	unstored string // rotated refresh token that could be stored nowhere
 }
+
+// MinRefreshTime is the least deadline left for which a refresh is started.
+var MinRefreshTime = 2 * time.Second
 
 func (s *SigninFetcher) ID() string { return "signin" }
 
@@ -105,6 +117,25 @@ func (s *SigninFetcher) log(m string) {
 	if s.Log != nil {
 		s.Log(m)
 	}
+}
+
+func (s *SigninFetcher) fallbackPath() string {
+	if s.FallbackDir == "" || s.dpop == nil {
+		return ""
+	}
+	return filepath.Join(s.FallbackDir, s.Profile+"-"+s.dpop.Thumbprint()+".refresh-token")
+}
+
+func (s *SigninFetcher) readFallback() string {
+	p := s.fallbackPath()
+	if p == "" {
+		return ""
+	}
+	b, err := os.ReadFile(p)
+	if err != nil || fsutil.CheckPrivateFile(p) != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 func (s *SigninFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse, error) {
@@ -121,6 +152,9 @@ func (s *SigninFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse, err
 	}
 	rt := s.unstored
 	if rt == "" {
+		rt = s.readFallback()
+	}
+	if rt == "" {
 		b, err := s.Store.Get(RefreshItem(s.Profile))
 		if errors.Is(err, secrets.ErrNotFound) {
 			return nil, ErrNotSignedIn
@@ -130,17 +164,19 @@ func (s *SigninFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse, err
 		}
 		rt = string(b)
 	}
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 12*time.Second)
+	budget := 12 * time.Second
+	if dl, ok := ctx.Deadline(); ok {
+		left := time.Until(dl) - time.Second // leave time to store and answer
+		if left < MinRefreshTime {
+			return nil, errors.New("not enough time left to refresh the sign-in safely; retry")
+		}
+		budget = min(budget, left)
+	}
+	rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 	defer cancel()
 	t, err := s.Client.Refresh(rctx, s.dpop, rt)
 	if t != nil && t.RefreshToken != "" {
-		if serr := s.store(t.RefreshToken); serr != nil {
-			s.unstored = t.RefreshToken
-			s.log("could not store the rotated refresh token in " + s.Store.Location() + " (" + serr.Error() +
-				"); this process keeps working, but the sign-in ends when it exits: fix the keychain and run `acog login`")
-		} else {
-			s.unstored = ""
-		}
+		s.keep(t.RefreshToken)
 	}
 	switch {
 	case gwclient.IsCode(err, "invalid_grant"):
@@ -151,6 +187,31 @@ func (s *SigninFetcher) Fetch(ctx context.Context) (*gwclient.TokenResponse, err
 		return nil, err
 	}
 	return t, nil
+}
+
+// keep persists a rotated refresh token: the secret store, else the fallback
+// file, else this process's memory.
+func (s *SigninFetcher) keep(rt string) {
+	fb := s.fallbackPath()
+	serr := s.store(rt)
+	if serr == nil {
+		s.unstored = ""
+		if fb != "" {
+			_ = os.Remove(fb)
+		}
+		return
+	}
+	if fb != "" {
+		if err := fsutil.WriteFileAtomic(fb, []byte(rt), 0o600); err == nil {
+			s.unstored = ""
+			s.log("could not store the rotated refresh token in " + s.Store.Location() + " (" + serr.Error() +
+				"); kept it in the owner-only file " + fb + " until the keychain works again")
+			return
+		}
+	}
+	s.unstored = rt
+	s.log("could not store the rotated refresh token anywhere (" + serr.Error() +
+		"); your sign-in will end at the next refresh by any other acog process: fix the keychain and run `acog login`")
 }
 
 func (s *SigninFetcher) store(rt string) error {

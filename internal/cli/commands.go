@@ -150,9 +150,19 @@ func (a *App) logoutCmd() *cobra.Command {
 			var confirmed bool
 			err = a.withProfileLockWait(ctx, name, 30*time.Second, func() error {
 				var lerr error
+				// Clear the cached token for the sign-in's own gateway as well as
+				// the one this command resolved to.
+				gws := []string{p.GatewayURL}
+				if b, gerr := st.Get(tokens.GatewayItem(name)); gerr == nil {
+					gws = append(gws, string(b))
+				}
 				confirmed, lerr = login.Logout(ctx, name, a.userAgent(), st)
-				if m, merr := a.manager(name, p, "signin"); merr == nil {
-					m.Clear()
+				for _, gw := range gws {
+					pp := p
+					pp.GatewayURL = gw
+					if m, merr := a.manager(name, pp, "signin"); merr == nil {
+						m.Clear()
+					}
 				}
 				return lerr
 			})
@@ -450,19 +460,24 @@ enrolment, ` + "`acog token --source registered`" + ` signs in with the host key
 			if err != nil {
 				return err
 			}
-			if p.Source == "" {
-				if f, err := config.Load(a.Dirs); err == nil {
-					pp := f.Profiles[name]
-					pp.Source = "registered"
-					if pp.GatewayURL == "" {
-						pp.GatewayURL = p.GatewayURL
-					}
-					f.Profiles[name] = pp
-					_ = config.Save(a.Dirs, f)
-				}
+			// The profile records the gateway the host enrolled with, so later
+			// runs (and rollovers) go there without --gateway or env.
+			f, err := config.Load(a.Dirs)
+			if err != nil {
+				return err
 			}
-			fmt.Fprintf(a.Stderr, "Enrolled: lineage %s of rule %s. Host key stored as an owner-only file in %s; it rolls every %s.\n",
-				st.LineageID, st.RuleID, a.Dirs.Config, time.Duration(st.RolloverInterval)*time.Second)
+			pp := f.Profiles[name]
+			pp.GatewayURL = p.GatewayURL
+			if pp.Source == "" {
+				pp.Source = "registered"
+			}
+			f.Profiles[name] = pp
+			if err := config.Save(a.Dirs, f); err != nil {
+				return fmt.Errorf("enrolled, but could not save the profile: %w", err)
+			}
+			fmt.Fprintf(a.Stderr, "Enrolled with %s: lineage %s of rule %s. Host key stored as an owner-only file in %s; it rolls every %s.\n",
+				p.GatewayURL, gwclient.Clean(st.LineageID), gwclient.Clean(st.RuleID), a.Dirs.Config,
+				time.Duration(st.RolloverInterval)*time.Second)
 			return nil
 		},
 	}

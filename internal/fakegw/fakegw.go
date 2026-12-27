@@ -64,6 +64,7 @@ type Server struct {
 	enrCodes map[string]*enrCode
 
 	Exchanges      int // successful mints of any kind
+	TokenRequests  int // every request to the token endpoint
 	SigninRefreshs int
 	StatusCalls    int
 	// Upstream records every data-plane request (headers cloned).
@@ -356,6 +357,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
+	s.TokenRequests++
 	fail, delay := s.FailExchanges, s.ExchangeDelay
 	s.mu.Unlock()
 	if delay > 0 {

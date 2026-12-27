@@ -125,7 +125,8 @@ func (a *App) manager(name string, p config.Profile, sourceSpec string) (*tokens
 		if err != nil {
 			return nil, err
 		}
-		f = &tokens.SigninFetcher{Profile: name, Store: st, Client: cl, Log: func(s string) { a.logf("%s", s) }}
+		f = &tokens.SigninFetcher{Profile: name, Store: st, Client: cl, Log: func(s string) { a.logf("%s", s) },
+			FallbackDir: filepath.Join(a.Dirs.State, "signin")}
 	case sources.KindRegistered:
 		f = &tokens.RegisteredFetcher{Profile: name, Dirs: a.Dirs, Client: cl, Log: func(s string) { a.logf("%s", s) }}
 	default:

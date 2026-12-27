@@ -314,13 +314,20 @@ func (r *RegisteredFetcher) maybeRollover(ctx context.Context, st *RegState, for
 		// answer was lost, the server's current key IS the pending key and the
 		// refusal is about the re-send. Ask the server which key it accepts
 		// before discarding anything: an exchange signed by the pending key.
-		if _, xerr := r.exchange(ctx, st, pending); xerr == nil {
+		_, xerr := r.exchange(ctx, st, pending)
+		switch {
+		case xerr == nil:
 			r.log("the gateway already holds the pending key; promoting it")
-		} else {
-			// The server does not know the pending key: discard it so the next
-			// attempt starts clean, and keep using the current key.
+		case gwclient.IsCode(xerr, "invalid_grant"):
+			// The server refuses the pending key too: it does not hold it.
+			// Discard it so the next attempt starts clean; keep the current key.
 			_ = os.Remove(pendingPath)
 			return err
+		default:
+			// Could not find out (network, 429, 5xx). Keep the pending key: the
+			// server may hold it, and a different next key from the same parent
+			// would look like a clone and quarantine the lineage.
+			return fmt.Errorf("%w (and could not confirm whether the gateway holds the pending key: %v)", err, xerr)
 		}
 	}
 	// Acknowledged: promote. current.pem is replaced atomically; a crash

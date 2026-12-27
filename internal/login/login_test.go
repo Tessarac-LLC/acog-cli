@@ -241,3 +241,25 @@ func TestReLoginRevokesPreviousGrant(t *testing.T) {
 		t.Fatalf("want the replaced grant revoked, got %d revoked of %d", revoked, len(e.gw.GrantIDs()))
 	}
 }
+
+func TestDeniedConsentDescriptionSanitized(t *testing.T) {
+	e := setup(t)
+	done := make(chan error, 1)
+	got := make(chan string, 1)
+	go func() {
+		_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store,
+			Resource: e.gw.GatewayURL(), Timeout: 5 * time.Second,
+			OpenBrowser: func(u string) error { got <- u; return nil }})
+		done <- err
+	}()
+	u, _ := url.Parse(<-got)
+	resp, err := http.Get(u.Query().Get("redirect_uri") + "?error=access_denied&state=" + u.Query().Get("state") +
+		"&error_description=" + url.QueryEscape("no\x1b[2Jway"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if err := <-done; err == nil || strings.ContainsRune(err.Error(), 0x1b) {
+		t.Fatalf("escape sequence reached the error: %q", err)
+	}
+}

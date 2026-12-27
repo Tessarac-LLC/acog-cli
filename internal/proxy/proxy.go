@@ -242,7 +242,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil && r.Body != http.NoBody {
 		buf, err := io.ReadAll(io.LimitReader(r.Body, int64(MaxReplayBody)+1))
 		if err != nil {
-			refuse(w, http.StatusBadRequest, "could not read the request body")
+			h.refuse(w, r, http.StatusBadRequest, "could not read the request body")
 			return
 		}
 		if len(buf) <= MaxReplayBody {

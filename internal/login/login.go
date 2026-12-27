@@ -96,10 +96,11 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 			}
 			var res result
 			if e := q.Get("error"); e != "" {
-				res.err = fmt.Errorf("sign-in was not completed: %s", q.Get("error_description"))
-				if q.Get("error_description") == "" {
-					res.err = fmt.Errorf("sign-in was not completed: %s", e)
+				msg := gwclient.Clean(q.Get("error_description"))
+				if msg == "" {
+					msg = gwclient.Clean(e)
 				}
+				res.err = fmt.Errorf("sign-in was not completed: %s", msg)
 			} else if c := q.Get("code"); c != "" {
 				res.code = c
 			} else {
@@ -177,6 +178,12 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 				_ = gwclient.New(string(oldGW), o.Client.UserAgent).Revoke(rctx, gwclient.NewDPoP(ok), string(old))
 				cancel()
 			}
+		}
+		// The gateway binding is removed first and written last: if any write
+		// below fails, the profile reads as signed out instead of pairing the
+		// new grant's credentials with the old gateway.
+		if err := o.Store.Delete(tokens.GatewayItem(o.Profile)); err != nil {
+			return fmt.Errorf("clear sign-in gateway in %s: %w", o.Store.Location(), err)
 		}
 		if err := o.Store.Set(tokens.DeviceKeyItem(o.Profile), pemKey); err != nil {
 			return fmt.Errorf("store device key in %s: %w", o.Store.Location(), err)

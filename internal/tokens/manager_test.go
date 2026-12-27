@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -310,5 +311,70 @@ func TestTimingBoundaries(t *testing.T) {
 	f.clk.Add(time.Second + time.Millisecond) // exactly 60 s left
 	if got, _ := m.Get(ctx); got == t1 {
 		t.Fatal("kept with exactly 60 s left")
+	}
+}
+
+// Round-2 F10: concurrent callers in one process (the proxy) share one slow
+// refresh instead of failing on their own process's file lock.
+func TestSameProcessCallersShareASlowRefresh(t *testing.T) {
+	old := LockWait
+	LockWait = 300 * time.Millisecond
+	t.Cleanup(func() { LockWait = old })
+	f := newFixture(t)
+	f.gw.Set(func(s *fakegw.Server) { s.ExchangeDelay = 800 * time.Millisecond })
+	m := f.manager(&staticSource{gw: f.gw})
+	var wg sync.WaitGroup
+	errs := make([]error, 5)
+	for i := range errs {
+		wg.Add(1)
+		go func() { defer wg.Done(); _, errs[i] = m.Get(context.Background()) }()
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("caller %d: %v", i, err)
+		}
+	}
+	if n := f.gw.TokenCount(); n != 1 {
+		t.Fatalf("%d exchanges, want 1", n)
+	}
+}
+
+// Round-2 F9 (fetchbudget): a long Retry-After ends the attempt within the
+// fetch budget instead of sleeping with the lock held.
+func TestFetchBudgetBoundsRetryAfter(t *testing.T) {
+	old := FetchBudget
+	FetchBudget = 500 * time.Millisecond
+	t.Cleanup(func() { FetchBudget = old })
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "20")
+		w.WriteHeader(503)
+	}))
+	defer ts.Close()
+	f := newFixture(t)
+	cl := gwclient.New(ts.URL, "t")
+	m := &Manager{Profile: "p", Dirs: f.dirs, Client: cl, Now: f.clk.Now,
+		Fetcher: &AssertionFetcher{Source: &staticSource{gw: f.gw}, Audience: "a", RuleID: "fdr_x", OrgID: "org_x", Client: cl}}
+	start := time.Now()
+	if _, err := m.Get(context.Background()); err == nil {
+		t.Fatal("expected failure")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("held the lock for %s", d)
+	}
+}
+
+// Round-2 F9 (minroll-runtime): a state file with a too-short interval still
+// rolls no more than hourly.
+func TestRuntimeMinimumRollover(t *testing.T) {
+	f := newFixture(t)
+	st := f.enroll(t)
+	st.RolloverInterval = 60
+	_ = saveRegState(f.dirs, "p", st)
+	r := f.regFetcher(f.dirs)
+	f.clk.Add(30 * time.Minute)
+	_, _ = r.Fetch(context.Background())
+	if s2, _ := LoadRegState(f.dirs, "p"); s2.Kid != st.Kid {
+		t.Fatal("rolled before an hour")
 	}
 }

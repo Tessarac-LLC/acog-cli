@@ -14,8 +14,8 @@ func TestExclusiveWithBoundedWait(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	_, err = Acquire(ctx, p)
 	cancel()
 	if !errors.Is(err, ErrTimeout) || time.Since(start) < 200*time.Millisecond {

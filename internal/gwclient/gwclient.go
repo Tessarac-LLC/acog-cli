@@ -112,7 +112,9 @@ func Retryable(err error) bool {
 	return errors.As(err, &te)
 }
 
-func clean(s string) string {
+// Clean makes server-supplied text safe to print: control characters (which
+// include terminal escape sequences) become spaces, and length is capped.
+func Clean(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
@@ -172,8 +174,8 @@ func errorFrom(resp *http.Response, body []byte) *Error {
 			e.Description = oe.ErrorDescription
 		}
 	}
-	e.Code = clean(e.Code)
-	e.Description = clean(e.Description)
+	e.Code = Clean(e.Code)
+	e.Description = Clean(e.Description)
 	if ra := resp.Header.Get("Retry-After"); ra != "" {
 		if s, err := strconv.Atoi(ra); err == nil && s >= 0 && s <= 3600 {
 			e.RetryAfter = time.Duration(s) * time.Second
@@ -194,7 +196,7 @@ func parseToken(resp *http.Response, body []byte) (*TokenResponse, error) {
 		return nil, errors.New("gateway token response has no ACOG access token")
 	}
 	if !strings.EqualFold(t.TokenType, "bearer") {
-		return nil, fmt.Errorf("gateway token response has token_type %q, want Bearer", clean(t.TokenType))
+		return nil, fmt.Errorf("gateway token response has token_type %q, want Bearer", Clean(t.TokenType))
 	}
 	if t.ExpiresIn <= 0 || t.ExpiresIn > 24*3600 {
 		return nil, fmt.Errorf("gateway token response has expires_in %d", t.ExpiresIn)
