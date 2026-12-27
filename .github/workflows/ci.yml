@@ -1,0 +1,217 @@
+# Checks on every push to main/develop and every pull request.
+#
+# Runs on GitHub-hosted runners and needs nothing outside this repository, so
+# it works the same when the repository is public (pull requests from forks
+# get a read-only token and no secrets). Every tool is pinned: actions by
+# commit SHA, downloads by SHA-256 (ci/install-tools.sh), images by digest,
+# Go tools through the Go checksum database. The semgrep rule packs and the
+# trivy vulnerability database are fetched current on purpose, so new
+# findings fail the build.
+name: ci
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+  # release.yml runs this whole suite on the tagged commit before publishing.
+  workflow_call:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow_ref }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GOWORK: "off"
+  GOTOOLCHAIN: local
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          [ -z "$out" ] || { echo "not gofmt-formatted:"; echo "$out"; exit 1; }
+      - name: go mod tidy is clean
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      - name: vet and build every release target
+        run: |
+          for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            echo "== $t"
+            GOOS="${t%/*}" GOARCH="${t#*/}" go vet ./...
+            GOOS="${t%/*}" GOARCH="${t#*/}" CGO_ENABLED=0 go build -o /dev/null ./cmd/acog
+          done
+      - name: go test -race
+        env:
+          ACOG_SECRET_STORE: file # never reach for a keychain on a runner
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+      - name: coverage
+        run: go tool cover -func=coverage.out | tail -1
+      - name: THIRD_PARTY_LICENSES.md is current
+        run: |
+          sh ci/third-party-licenses.sh "$RUNNER_TEMP/tpl.md"
+          diff -u THIRD_PARTY_LICENSES.md "$RUNNER_TEMP/tpl.md"
+
+  windows:
+    name: test (windows)
+    runs-on: windows-2025
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: go test
+        env:
+          ACOG_SECRET_STORE: file
+        run: go test -count=1 ./...
+
+  macos:
+    name: test (macos)
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: go test
+        env:
+          ACOG_SECRET_STORE: file
+        run: go test -count=1 ./...
+
+  release-config:
+    name: release-config
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: install goreleaser
+        run: |
+          BINDIR="$RUNNER_TEMP/bin" sh ci/install-tools.sh goreleaser
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: goreleaser check and snapshot build (no signing, nothing published)
+        env:
+          TAP_GITHUB_TOKEN: unused
+        run: |
+          goreleaser check
+          goreleaser release --snapshot --clean --skip=publish,sign
+          ls -l dist
+
+  image:
+    name: image (build and scan, not pushed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: hadolint
+        run: docker run --rm -i hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d < Dockerfile
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: build amd64 (loaded for the scan) and arm64 (cross-compiled)
+        run: |
+          docker buildx build --platform linux/amd64 --load -t acog:ci .
+          docker buildx build --platform linux/arm64 -t acog:ci-arm64 .
+          docker run --rm acog:ci --version
+      - name: trivy (fixable MEDIUM and above fail)
+        run: |
+          BINDIR="$RUNNER_TEMP/bin" sh ci/install-tools.sh trivy
+          "$RUNNER_TEMP/bin/trivy" image --exit-code 1 --severity MEDIUM,HIGH,CRITICAL --ignore-unfixed acog:ci
+
+  secrets:
+    name: secrets (gitleaks, full history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: gitleaks
+        run: |
+          BINDIR="$RUNNER_TEMP/bin" sh ci/install-tools.sh gitleaks
+          "$RUNNER_TEMP/bin/gitleaks" git --redact --exit-code 1 .
+
+  sast:
+    name: sast (semgrep)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # MEDIUM and above (ERROR/WARNING) fail; reviewed false positives are
+      # suppressed inline with `nosemgrep: <rule>` and a reason.
+      - name: semgrep
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src \
+            semgrep/semgrep:1.188.0@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 \
+            semgrep scan --metrics=off --config p/golang --config p/secrets --config p/github-actions \
+              --severity ERROR --severity WARNING --error .
+
+  deps:
+    name: deps (govulncheck)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: govulncheck (every reachable advisory fails)
+        run: |
+          # Built for this runner; GOOS below selects only what it analyses.
+          GOBIN="$RUNNER_TEMP/bin" go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          for os in linux darwin windows; do
+            echo "== $os"
+            GOOS=$os "$RUNNER_TEMP/bin/govulncheck" ./...
+          done
