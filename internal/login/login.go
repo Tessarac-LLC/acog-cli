@@ -1,0 +1,210 @@
+// Package login implements developer sign-in (spec §4.5): OAuth 2.1
+// authorization code + PKCE with a loopback redirect (RFC 8252), the code bound
+// to a DPoP device key (RFC 9449 §10), first-party client "acog-cli".
+package login
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"errors"
+	"fmt"
+	"html"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"runtime"
+	"strconv"
+	"time"
+
+	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
+	"github.com/Tessarac-LLC/acog-cli/internal/jose"
+	"github.com/Tessarac-LLC/acog-cli/internal/secrets"
+	"github.com/Tessarac-LLC/acog-cli/internal/tokens"
+)
+
+// Options configure one sign-in.
+type Options struct {
+	Profile string
+	Client  *gwclient.Client
+	Store   secrets.Store
+	// Resource is the protected resource (spec §4.5: https://<host>/gateway).
+	Resource string
+	// OpenBrowser opens the authorization URL; nil means print only.
+	OpenBrowser func(string) error
+	Out         io.Writer
+	Timeout     time.Duration
+}
+
+type result struct {
+	code string
+	err  error
+}
+
+// Login runs the flow and stores the device key and refresh token.
+func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
+	if o.Timeout == 0 {
+		o.Timeout = 5 * time.Minute
+	}
+	key, err := jose.GenerateKey()
+	if err != nil {
+		return nil, err
+	}
+	dpop := gwclient.NewDPoP(key)
+	verifier := jose.RandomID(32)
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := jose.B64().EncodeToString(sum[:])
+	state := jose.RandomID(32)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("open loopback listener: %w", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	redirectURI := "http://127.0.0.1:" + strconv.Itoa(port) + "/callback"
+	hostOK := "127.0.0.1:" + strconv.Itoa(port)
+
+	done := make(chan result, 1)
+	srv := &http.Server{
+		ReadHeaderTimeout: 10 * time.Second,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			// Only the browser's redirect is accepted: GET /callback on the exact
+			// loopback host (a DNS-rebound name would carry another Host).
+			if r.Method != http.MethodGet || r.URL.Path != "/callback" || r.Host != hostOK {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
+			q := r.URL.Query()
+			if subtle.ConstantTimeCompare([]byte(q.Get("state")), []byte(state)) != 1 {
+				http.Error(w, "state mismatch: start again with `acog login`", http.StatusBadRequest)
+				return
+			}
+			var res result
+			if e := q.Get("error"); e != "" {
+				res.err = fmt.Errorf("sign-in was not completed: %s", q.Get("error_description"))
+				if q.Get("error_description") == "" {
+					res.err = fmt.Errorf("sign-in was not completed: %s", e)
+				}
+			} else if c := q.Get("code"); c != "" {
+				res.code = c
+			} else {
+				res.err = errors.New("the redirect carried no authorization code")
+			}
+			msg := "Signed in. You can close this window and return to the terminal."
+			if res.err != nil {
+				msg = "Sign-in did not complete: " + res.err.Error()
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "default-src 'none'")
+			_, _ = io.WriteString(w, "<!doctype html><title>acog</title><p>"+html.EscapeString(msg)+"</p>")
+			select {
+			case done <- res:
+			default:
+			}
+		}),
+	}
+	go func() { _ = srv.Serve(ln) }()
+	defer func() {
+		sctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		_ = srv.Shutdown(sctx)
+		cancel()
+	}()
+
+	authURL := o.Client.Base + "/v1/federation/authorize?" + url.Values{
+		"response_type":         {"code"},
+		"client_id":             {gwclient.ClientID},
+		"redirect_uri":          {redirectURI},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"state":                 {state},
+		"scope":                 {"gateway:proxy"},
+		"resource":              {o.Resource},
+		"dpop_jkt":              {dpop.Thumbprint()},
+	}.Encode()
+	if o.Out != nil {
+		fmt.Fprintf(o.Out, "Opening your browser to sign in. If it does not open, visit:\n\n  %s\n\n", authURL)
+	}
+	if o.OpenBrowser != nil {
+		if err := o.OpenBrowser(authURL); err != nil && o.Out != nil {
+			fmt.Fprintf(o.Out, "(could not open a browser: %v)\n", err)
+		}
+	}
+
+	var res result
+	select {
+	case res = <-done:
+	case <-time.After(o.Timeout):
+		return nil, errors.New("timed out waiting for the browser sign-in")
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if res.err != nil {
+		return nil, res.err
+	}
+
+	t, err := o.Client.RedeemCode(ctx, dpop, res.code, redirectURI, verifier, o.Resource, o.Store.Kind())
+	if err != nil {
+		return nil, err
+	}
+
+	// Best effort: end the grant this login replaces, with its own device key.
+	if old, err := o.Store.Get(tokens.RefreshItem(o.Profile)); err == nil {
+		if ok, err := tokens.LoadDeviceKey(o.Store, o.Profile); err == nil {
+			rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_ = o.Client.Revoke(rctx, gwclient.NewDPoP(ok), string(old))
+			cancel()
+		}
+	}
+	pemKey, err := jose.MarshalPrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	if err := o.Store.Set(tokens.DeviceKeyItem(o.Profile), pemKey); err != nil {
+		return nil, fmt.Errorf("store device key in %s: %w", o.Store.Location(), err)
+	}
+	if err := o.Store.Set(tokens.RefreshItem(o.Profile), []byte(t.RefreshToken)); err != nil {
+		return nil, fmt.Errorf("store refresh token in %s: %w", o.Store.Location(), err)
+	}
+	return t, nil
+}
+
+// Logout revokes the grant server-side (best effort) and deletes local state.
+// It reports whether the server confirmed the revocation.
+func Logout(ctx context.Context, profile string, c *gwclient.Client, st secrets.Store) (bool, error) {
+	confirmed := false
+	rt, err := st.Get(tokens.RefreshItem(profile))
+	if err == nil {
+		if k, kerr := tokens.LoadDeviceKey(st, profile); kerr == nil {
+			if c.Revoke(ctx, gwclient.NewDPoP(k), string(rt)) == nil {
+				confirmed = true
+			}
+		}
+	} else if !errors.Is(err, secrets.ErrNotFound) {
+		return false, err
+	}
+	for _, item := range []string{tokens.RefreshItem(profile), tokens.DeviceKeyItem(profile)} {
+		if err := st.Delete(item); err != nil {
+			return confirmed, fmt.Errorf("delete %s from %s: %w", item, st.Location(), err)
+		}
+	}
+	return confirmed, nil
+}
+
+// OpenBrowser opens u with the platform's URL handler. The URL is passed as a
+// single argument, never through a shell.
+func OpenBrowser(u string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", u)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	default:
+		cmd = exec.Command("xdg-open", u)
+	}
+	return cmd.Start()
+}

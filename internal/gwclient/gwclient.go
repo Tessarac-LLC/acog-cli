@@ -1,0 +1,451 @@
+// Package gwclient talks to the ACOG gateway: the gateway-auth token, enrol,
+// rollover and revoke endpoints, and the data plane's token-status endpoint.
+//
+// Every call has its own deadline, never follows a redirect (a redirect could
+// send a credential to another host), caps the response size, and never puts a
+// token in an error message.
+package gwclient
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/Tessarac-LLC/acog-cli/internal/jose"
+)
+
+// GrantJWTBearer is RFC 7523's grant type.
+const GrantJWTBearer = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+
+// ClientID is the first-party sign-in client (spec §4.5).
+const ClientID = "acog-cli"
+
+const maxBody = 64 << 10
+
+// Client is a gateway client for one gateway base URL.
+type Client struct {
+	Base      string // normalized gateway URL, no trailing slash
+	HTTP      *http.Client
+	UserAgent string
+}
+
+// New returns a client with the helper's defaults.
+func New(base, userAgent string) *Client {
+	return &Client{
+		Base:      strings.TrimRight(base, "/"),
+		UserAgent: userAgent,
+		HTTP: &http.Client{
+			Timeout: 12 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+}
+
+// TokenResponse is an OAuth token response.
+type TokenResponse struct {
+	AccessToken  string `json:"access_token"`
+	TokenType    string `json:"token_type"`
+	ExpiresIn    int64  `json:"expires_in"`
+	RefreshToken string `json:"refresh_token,omitempty"`
+	Scope        string `json:"scope,omitempty"`
+}
+
+// Error is a refused or failed request. It never contains a credential.
+type Error struct {
+	Status      int
+	Code        string // OAuth error code, e.g. invalid_grant
+	Description string
+	RetryAfter  time.Duration
+}
+
+func (e *Error) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "gateway answered %d", e.Status)
+	if e.Code != "" {
+		fmt.Fprintf(&b, " %s", e.Code)
+	}
+	if e.Description != "" {
+		fmt.Fprintf(&b, ": %s", e.Description)
+	}
+	if e.RetryAfter > 0 {
+		fmt.Fprintf(&b, " (retry after %s)", e.RetryAfter)
+	}
+	return b.String()
+}
+
+// IsCode reports whether err is a gateway error with the given OAuth code.
+func IsCode(err error, code string) bool {
+	var e *Error
+	return errors.As(err, &e) && e.Code == code
+}
+
+// Retryable reports whether the request may succeed if retried later
+// (429, 5xx, transport errors).
+func Retryable(err error) bool {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Status == 429 || e.Status >= 500
+	}
+	return err != nil
+}
+
+func clean(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	if len(s) > 300 {
+		s = s[:300] + "…"
+	}
+	return s
+}
+
+func (c *Client) url(path string) string { return c.Base + path }
+
+func (c *Client) do(ctx context.Context, req *http.Request) (*http.Response, []byte, error) {
+	req = req.WithContext(ctx)
+	if c.UserAgent != "" {
+		req.Header.Set("User-Agent", c.UserAgent)
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		// url.Error includes the URL only; no credential is ever in a URL.
+		return nil, nil, fmt.Errorf("gateway request failed: %w", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil {
+		return nil, nil, fmt.Errorf("gateway response: %w", err)
+	}
+	if len(body) > maxBody {
+		return nil, nil, errors.New("gateway response too large")
+	}
+	return resp, body, nil
+}
+
+func errorFrom(resp *http.Response, body []byte) *Error {
+	e := &Error{Status: resp.StatusCode}
+	var oe struct {
+		Error            any    `json:"error"`
+		ErrorDescription string `json:"error_description"`
+		Status           string `json:"status"`
+	}
+	if json.Unmarshal(body, &oe) == nil {
+		switch v := oe.Error.(type) {
+		case string:
+			e.Code = v
+		case map[string]any: // control-plane {"error":{"type","message"}} shape
+			if t, ok := v["type"].(string); ok {
+				e.Code = t
+			}
+			if m, ok := v["message"].(string); ok {
+				e.Description = m
+			}
+		}
+		if oe.ErrorDescription != "" {
+			e.Description = oe.ErrorDescription
+		}
+	}
+	e.Code = clean(e.Code)
+	e.Description = clean(e.Description)
+	if ra := resp.Header.Get("Retry-After"); ra != "" {
+		if s, err := strconv.Atoi(ra); err == nil && s >= 0 && s <= 3600 {
+			e.RetryAfter = time.Duration(s) * time.Second
+		}
+	}
+	return e
+}
+
+func parseToken(resp *http.Response, body []byte) (*TokenResponse, error) {
+	if resp.StatusCode != http.StatusOK {
+		return nil, errorFrom(resp, body)
+	}
+	var t TokenResponse
+	if err := json.Unmarshal(body, &t); err != nil {
+		return nil, errors.New("gateway token response is not JSON")
+	}
+	if !strings.HasPrefix(t.AccessToken, "acog_") || len(t.AccessToken) > 512 {
+		return nil, errors.New("gateway token response has no ACOG access token")
+	}
+	if !strings.EqualFold(t.TokenType, "bearer") {
+		return nil, fmt.Errorf("gateway token response has token_type %q, want Bearer", clean(t.TokenType))
+	}
+	if t.ExpiresIn <= 0 || t.ExpiresIn > 24*3600 {
+		return nil, fmt.Errorf("gateway token response has expires_in %d", t.ExpiresIn)
+	}
+	return &t, nil
+}
+
+// ExchangeJWT exchanges an assertion (RFC 7523, Anthropic-compatible JSON).
+func (c *Client) ExchangeJWT(ctx context.Context, assertion, ruleID, orgID string) (*TokenResponse, error) {
+	if ruleID == "" || orgID == "" {
+		return nil, errors.New("federation rule id and organization id are required (configure the profile or set ACOG_FEDERATION_RULE_ID / ACOG_ORGANIZATION_ID)")
+	}
+	b, _ := json.Marshal(map[string]string{
+		"grant_type":         GrantJWTBearer,
+		"assertion":          assertion,
+		"federation_rule_id": ruleID,
+		"organization_id":    orgID,
+	})
+	req, _ := http.NewRequest(http.MethodPost, c.url("/v1/oauth/token"), bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	resp, body, err := c.do(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return parseToken(resp, body)
+}
+
+// DPoP produces RFC 9449 proofs with one device key and remembers the latest
+// server nonce.
+type DPoP struct {
+	Key   *ecdsa.PrivateKey
+	mu    sync.Mutex
+	nonce string
+	now   func() time.Time
+}
+
+// NewDPoP wraps a device key.
+func NewDPoP(k *ecdsa.PrivateKey) *DPoP { return &DPoP{Key: k, now: time.Now} }
+
+// Thumbprint is the device key's RFC 7638 thumbprint (the jkt).
+func (d *DPoP) Thumbprint() string {
+	j, _ := jose.PublicJWK(&d.Key.PublicKey)
+	return j.Thumbprint()
+}
+
+// Proof builds a proof for htm/htu with the current nonce.
+func (d *DPoP) Proof(htm, htu string) (string, error) {
+	j, err := jose.PublicJWK(&d.Key.PublicKey)
+	if err != nil {
+		return "", err
+	}
+	d.mu.Lock()
+	nonce := d.nonce
+	d.mu.Unlock()
+	claims := map[string]any{"jti": jose.RandomID(16), "htm": htm, "htu": htu, "iat": d.now().Unix()}
+	if nonce != "" {
+		claims["nonce"] = nonce
+	}
+	return jose.Sign(d.Key, map[string]any{"typ": "dpop+jwt", "jwk": j}, claims)
+}
+
+func (d *DPoP) observe(resp *http.Response) {
+	if n := resp.Header.Get("DPoP-Nonce"); n != "" && len(n) <= 512 {
+		d.mu.Lock()
+		d.nonce = n
+		d.mu.Unlock()
+	}
+}
+
+// postDPoP posts a form with a DPoP proof, retrying once if the server asks
+// for a nonce (RFC 9449 §8).
+func (c *Client) postDPoP(ctx context.Context, d *DPoP, path string, form url.Values) (*http.Response, []byte, error) {
+	target := c.url(path)
+	for attempt := 0; ; attempt++ {
+		proof, err := d.Proof(http.MethodPost, target)
+		if err != nil {
+			return nil, nil, err
+		}
+		req, _ := http.NewRequest(http.MethodPost, target, strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("DPoP", proof)
+		resp, body, err := c.do(ctx, req)
+		if err != nil {
+			return nil, nil, err
+		}
+		d.observe(resp)
+		if attempt == 0 && (resp.StatusCode == 400 || resp.StatusCode == 401) &&
+			resp.Header.Get("DPoP-Nonce") != "" && errorFrom(resp, body).Code == "use_dpop_nonce" {
+			continue
+		}
+		return resp, body, nil
+	}
+}
+
+// RedeemCode redeems an authorization code (spec §4.5).
+func (c *Client) RedeemCode(ctx context.Context, d *DPoP, code, redirectURI, verifier, resource, keyStorage string) (*TokenResponse, error) {
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {redirectURI},
+		"client_id":     {ClientID},
+		"code_verifier": {verifier},
+		"resource":      {resource},
+	}
+	if keyStorage != "" {
+		form.Set("acog_key_storage", keyStorage)
+	}
+	resp, body, err := c.postDPoP(ctx, d, "/v1/oauth/token", form)
+	if err != nil {
+		return nil, err
+	}
+	t, err := parseToken(resp, body)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(t.RefreshToken, "acog_grt_") {
+		return nil, errors.New("gateway sign-in response has no refresh token")
+	}
+	return t, nil
+}
+
+// Refresh rotates a refresh token.
+func (c *Client) Refresh(ctx context.Context, d *DPoP, refreshToken string) (*TokenResponse, error) {
+	resp, body, err := c.postDPoP(ctx, d, "/v1/oauth/token", url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+		"client_id":     {ClientID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	t, err := parseToken(resp, body)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.HasPrefix(t.RefreshToken, "acog_grt_") {
+		return nil, errors.New("gateway refresh response has no rotated refresh token")
+	}
+	return t, nil
+}
+
+// Revoke ends a sign-in grant (RFC 7009 shape). Unknown tokens are success.
+func (c *Client) Revoke(ctx context.Context, d *DPoP, refreshToken string) error {
+	resp, body, err := c.postDPoP(ctx, d, "/v1/federation/revoke", url.Values{
+		"token":           {refreshToken},
+		"token_type_hint": {"refresh_token"},
+		"client_id":       {ClientID},
+	})
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
+		return errorFrom(resp, body)
+	}
+	return nil
+}
+
+// Status values of GET /v1/token/status (contract C5).
+const (
+	StatusActive      = "active"
+	StatusRevoked     = "revoked"
+	StatusUnavailable = "unavailable"
+)
+
+// TokenStatus asks the data plane whether token is still good. Any answer other
+// than a well-formed active/revoked (store error, network error, unexpected
+// shape) is "unavailable": the caller keeps its cached token, which still dies
+// on schedule.
+func (c *Client) TokenStatus(ctx context.Context, token string) string {
+	req, _ := http.NewRequest(http.MethodGet, c.url("/v1/token/status"), nil)
+	req.Header.Set("x-acog-key", token)
+	resp, body, err := c.do(ctx, req)
+	if err != nil {
+		return StatusUnavailable
+	}
+	var s struct {
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(body, &s) != nil {
+		return StatusUnavailable
+	}
+	if resp.StatusCode == http.StatusOK && (s.Status == StatusActive || s.Status == StatusRevoked) {
+		return s.Status
+	}
+	return StatusUnavailable
+}
+
+// EnrollRequest is the body of POST /v1/federation/enroll.
+type EnrollRequest struct {
+	Code      string   `json:"code"`
+	PublicJWK jose.JWK `json:"public_jwk"`
+	Proof     string   `json:"proof"`
+}
+
+// EnrollResponse is its answer.
+type EnrollResponse struct {
+	OrgID                   string `json:"organization_id"`
+	RuleID                  string `json:"federation_rule_id"`
+	LineageID               string `json:"lineage_id"`
+	Audience                string `json:"audience"`
+	Kid                     string `json:"kid"`
+	RolloverIntervalSeconds int64  `json:"rollover_interval_seconds"`
+}
+
+func (c *Client) postJSON(ctx context.Context, path string, in any) (*http.Response, []byte, error) {
+	b, err := json.Marshal(in)
+	if err != nil {
+		return nil, nil, err
+	}
+	req, _ := http.NewRequest(http.MethodPost, c.url(path), bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	return c.do(ctx, req)
+}
+
+// Enroll registers a host key with a one-time code.
+func (c *Client) Enroll(ctx context.Context, in EnrollRequest) (*EnrollResponse, error) {
+	resp, body, err := c.postJSON(ctx, "/v1/federation/enroll", in)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return nil, errorFrom(resp, body)
+	}
+	var out EnrollResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, errors.New("gateway enrol response is not JSON")
+	}
+	if out.OrgID == "" || out.RuleID == "" || out.LineageID == "" || out.Audience == "" {
+		return nil, errors.New("gateway enrol response is missing organization, rule, lineage or audience")
+	}
+	return &out, nil
+}
+
+// RolloverRequest is the body of POST /v1/federation/rollover.
+type RolloverRequest struct {
+	OrgID        string   `json:"organization_id"`
+	RuleID       string   `json:"federation_rule_id"`
+	LineageID    string   `json:"lineage_id"`
+	NewPublicJWK jose.JWK `json:"new_public_jwk"`
+	Assertion    string   `json:"assertion"`
+	NewKeyProof  string   `json:"new_key_proof"`
+}
+
+// RolloverResponse is its answer.
+type RolloverResponse struct {
+	Kid                string `json:"kid"`
+	PreviousValidUntil string `json:"previous_valid_until"`
+}
+
+// Rollover registers the next key of a lineage.
+func (c *Client) Rollover(ctx context.Context, in RolloverRequest) (*RolloverResponse, error) {
+	resp, body, err := c.postJSON(ctx, "/v1/federation/rollover", in)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return nil, errorFrom(resp, body)
+	}
+	var out RolloverResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, errors.New("gateway rollover response is not JSON")
+	}
+	return &out, nil
+}
