@@ -195,6 +195,20 @@ spec:
 The app container uses `http://127.0.0.1:18787` with the same Secret value as its API
 key. Inside a pod, loopback TCP is private to the pod.
 
+To make the app wait until the proxy is listening, run it as a native sidecar
+(an `initContainers` entry with `restartPolicy: Always`) with a startup probe. The
+proxy listens on 127.0.0.1, which a kubelet TCP probe cannot reach, so the probe runs
+`acog proxy --check` in the container; it exits 0 once the address accepts
+connections and sends nothing:
+
+```yaml
+      startupProbe:
+        exec:
+          command: ["/usr/local/bin/acog", "proxy", "--check"]
+        periodSeconds: 1
+        failureThreshold: 30
+```
+
 ## Hosts with no platform identity (on-prem VMs)
 
 An admin creates a one-time enrolment code in the console. On the host:

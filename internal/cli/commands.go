@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
 	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
@@ -328,7 +329,7 @@ func (a *App) newProxyKey(name string) (string, error) {
 
 func (a *App) proxyCmd() *cobra.Command {
 	var source, listen, keyFile string
-	var showKey, rotateKey bool
+	var showKey, rotateKey, check bool
 	c := &cobra.Command{
 		Use:   "proxy",
 		Short: "Run a loopback proxy that adds ACOG tokens for clients that only take a static key",
@@ -348,6 +349,14 @@ gateway with a fresh ACOG token, retrying once if that token was revoked.
 			name, p, err := a.load()
 			if err != nil {
 				return err
+			}
+			if check {
+				// For a startup probe (the image has no shell): succeed once the
+				// listen address accepts connections. Sends nothing.
+				if err := proxy.Check(listen, 2*time.Second); err != nil {
+					return fmt.Errorf("proxy not accepting on %s: %w", listen, err)
+				}
+				return nil
 			}
 			if rotateKey {
 				if keyFile != "" {
@@ -408,6 +417,7 @@ gateway with a fresh ACOG token, retrying once if that token was revoked.
 	c.Flags().StringVar(&listen, "listen", "127.0.0.1:18787", "loopback address, or unix:<path> for a 0600 Unix socket")
 	c.Flags().StringVar(&keyFile, "local-key-file", "", "read the local key from this file (sidecars): yours with mode 0600/0400, or a root-owned Secret mounted with your fsGroup, mode 0440")
 	c.Flags().BoolVar(&showKey, "show-key", false, "print the local key to configure in the client, then exit")
+	c.Flags().BoolVar(&check, "check", false, "exit 0 if a proxy is accepting connections on --listen (for a container startup probe), else 1")
 	c.Flags().BoolVar(&rotateKey, "rotate-key", false, "replace the local key (after it may have been exposed), print the new one, then exit")
 	return c
 }
@@ -439,11 +449,11 @@ enrolment, ` + "`acog token --source registered`" + ` signs in with the host key
 			}
 			switch {
 			case code == "-":
-				line, err := bufio.NewReader(a.Stdin).ReadString('\n')
-				if err != nil && line == "" {
-					return errors.New("no enrolment code on stdin")
+				c, err := a.readSecretLine("Paste the enrolment code, then press Enter: ")
+				if err != nil {
+					return err
 				}
-				code = line
+				code = c
 			case code == "":
 				code = os.Getenv("ACOG_ENROLLMENT_CODE")
 			default:
@@ -503,6 +513,26 @@ enrolment, ` + "`acog token --source registered`" + ` signs in with the host key
 	c.Flags().StringVar(&code, "code", "", "enrolment code, or - to read it from stdin")
 	c.Flags().BoolVar(&rollover, "rollover", false, "roll the host key now")
 	return c
+}
+
+// readSecretLine reads one line from stdin. On a terminal it prompts on stderr
+// and does not echo what is typed (an enrolment code is a credential); from a
+// pipe it reads silently.
+func (a *App) readSecretLine(prompt string) (string, error) {
+	if f, ok := a.Stdin.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		fmt.Fprint(a.Stderr, prompt)
+		b, err := term.ReadPassword(int(f.Fd()))
+		fmt.Fprintln(a.Stderr)
+		if err != nil {
+			return "", fmt.Errorf("read the enrolment code: %w", err)
+		}
+		return string(b), nil
+	}
+	line, err := bufio.NewReader(a.Stdin).ReadString('\n')
+	if err != nil && line == "" {
+		return "", errors.New("no enrolment code on stdin")
+	}
+	return line, nil
 }
 
 func (a *App) withProfileLock(ctx context.Context, name string, f func() error) error {

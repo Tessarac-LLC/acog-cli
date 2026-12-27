@@ -495,3 +495,21 @@ func TestEnrolFailsClosedOnStoreErrors(t *testing.T) {
 		t.Fatalf("enrolled with an unreadable sign-in item: %d %s", code, errOut)
 	}
 }
+
+// `acog proxy --check` is a startup probe: exit 0 once the address accepts.
+func TestProxyCheck(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if code, _, e := h.run(t, "", "proxy", "--check", "--listen", addr); code != 0 {
+		t.Fatalf("listening address reported down: %s", e)
+	}
+	ln.Close()
+	if code, _, _ := h.run(t, "", "proxy", "--check", "--listen", addr); code == 0 {
+		t.Fatal("closed address reported up")
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"time"
 )
 
 // Listen opens the proxy's listener. spec is "unix:<path>" for a Unix socket
@@ -47,4 +48,19 @@ func removeStaleSocket(path string) error {
 		return fmt.Errorf("%s is in use by another process", path)
 	}
 	return os.Remove(path)
+}
+
+// Check reports whether something accepts connections on the listen spec
+// ("unix:<path>" or a loopback host:port). It connects and closes; it sends no
+// request.
+func Check(spec string, timeout time.Duration) error {
+	network, addr := "tcp", spec
+	if path, ok := strings.CutPrefix(spec, "unix:"); ok {
+		network, addr = "unix", path
+	}
+	c, err := net.DialTimeout(network, addr, timeout)
+	if err != nil {
+		return err
+	}
+	return c.Close()
 }

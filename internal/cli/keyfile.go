@@ -23,7 +23,7 @@ func keyFilePolicy(path string, mode fs.FileMode, uid, gid, myUID uint32, myGrou
 	perm := mode.Perm()
 	switch {
 	case perm&0o007 != 0:
-		return fmt.Errorf("%s has mode %04o: other users can access it; it must have no permissions for others (0600, or 0440 for a Secret mounted with fsGroup)", path, perm)
+		return fmt.Errorf("%s has mode %04o: other users can access it. It must have no permissions for others: chmod 600 a file of your own; for a Kubernetes Secret, set defaultMode: 0440 on the Secret volume (with the pod's fsGroup)", path, perm)
 	case uid == myUID:
 		if perm&0o070 != 0 {
 			return fmt.Errorf("%s has mode %04o: members of its group can access it; use chmod 600", path, perm)

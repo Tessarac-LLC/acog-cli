@@ -114,3 +114,13 @@ func TestLocalKeyFileRefusesFIFO(t *testing.T) {
 		t.Fatal("reading a FIFO key path blocked")
 	}
 }
+
+// Kubernetes mounts Secret files 0644 unless the volume sets defaultMode; the
+// refusal must say exactly what to change.
+func TestWorldReadableRefusalNamesDefaultMode(t *testing.T) {
+	err := keyFilePolicy("/etc/acog/local-key", 0o644, 0, 3000, 1000, []uint32{3000})
+	if err == nil || !strings.Contains(err.Error(), "mode 0644") ||
+		!strings.Contains(err.Error(), "set defaultMode: 0440 on the Secret volume") {
+		t.Fatalf("refusal: %v", err)
+	}
+}
