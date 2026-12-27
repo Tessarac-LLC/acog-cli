@@ -29,6 +29,13 @@ Kubernetes: [docs/recipes.md](docs/recipes.md).
 
 ## Configuration
 
+`token`, `exec`, `proxy`, `login`, `logout`, `enroll` and `status` take `--gateway`,
+`--org` and `--rule`. Each value is taken from, highest first: the flag, the `ACOG_*`
+variable below, the profile, then the Anthropic SDK's own variable
+(`ANTHROPIC_BASE_URL` with any trailing `/anthropic` removed, `ANTHROPIC_ORGANIZATION_ID`,
+`ANTHROPIC_FEDERATION_RULE_ID`), so one set of variables serves the SDK and `acog`.
+`ANTHROPIC_BASE_URL` is ignored when it points at Anthropic's own API.
+
 Profiles live in the user config directory (`~/Library/Application Support/acog` on
 macOS, `~/.config/acog` on Linux, `%AppData%\acog` on Windows), mode 0600. Every field
 can be set from the environment instead, which is how CI uses it:

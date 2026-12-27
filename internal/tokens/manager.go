@@ -13,12 +13,13 @@ package tokens
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"math/big"
 	"os"
 	"path/filepath"
 	"time"
@@ -195,10 +196,10 @@ func (m *Manager) fetchWithRetry(ctx context.Context) (*gwclient.TokenResponse, 
 		if !gwclient.Retryable(err) || attempt >= 4 {
 			return nil, err
 		}
-		wait := backoff + time.Duration(rand.Int64N(int64(backoff)))
+		wait := backoff + jitter(backoff)
 		var ge *gwclient.Error
 		if errors.As(err, &ge) && ge.RetryAfter > 0 {
-			wait = ge.RetryAfter + time.Duration(rand.Int64N(int64(250*time.Millisecond)))
+			wait = ge.RetryAfter + jitter(250*time.Millisecond)
 		}
 		if dl, ok := ctx.Deadline(); ok && time.Until(dl) < wait {
 			return nil, err
@@ -222,3 +223,12 @@ func (m *Manager) Seed(t *gwclient.TokenResponse) error {
 
 // Clear deletes the cached token.
 func (m *Manager) Clear() { _ = os.Remove(m.cachePath()) }
+
+// jitter returns a uniform duration in [0, limit) from crypto/rand.
+func jitter(limit time.Duration) time.Duration {
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(limit)))
+	if err != nil {
+		return limit / 2
+	}
+	return time.Duration(n.Int64())
+}

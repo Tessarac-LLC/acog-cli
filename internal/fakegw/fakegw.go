@@ -151,12 +151,25 @@ func (s *Server) PlatformAssertion(sub string, ttl time.Duration) string {
 	return j
 }
 
-// NewEnrollmentCode returns a one-time code for the registered-key rule.
+// NewEnrollmentCode returns a one-time code for the registered-key rule, in
+// the contract C1 layout: code_id[0:26] rule_id[26:52] expiry[52:60] random[60:76].
+// ruleID must be a 26-byte id.
 func (s *Server) NewEnrollmentCode(ruleID string) string {
+	if len(ruleID) != 26 {
+		panic("fakegw: rule ids are 26 bytes")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	payload := jose.B64().EncodeToString([]byte("cid1|" + ruleID + "|" + jose.RandomID(16)))
-	c := "acog_enr_" + payload + ".mac" + jose.RandomID(8)
+	payload := make([]byte, 0, 76)
+	payload = append(payload, []byte(("cod_" + jose.RandomID(30))[:26])...)
+	payload = append(payload, ruleID...)
+	exp := uint64(s.Now().Add(10 * time.Minute).Unix())
+	for i := 7; i >= 0; i-- {
+		payload = append(payload, byte(exp>>(8*uint(i))))
+	}
+	rnd, _ := jose.B64().DecodeString(jose.RandomID(16))
+	payload = append(payload, rnd...)
+	c := "acog_enr_" + jose.B64().EncodeToString(payload) + ".mac" + jose.RandomID(8)
 	s.enrCodes[c] = &enrCode{ruleID: ruleID}
 	return c
 }
@@ -530,7 +543,8 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		resource: q.Get("resource"), expires: s.Now().Add(60 * time.Second)}
 	s.mu.Unlock()
 	v := url.Values{"code": {c}, "state": {q.Get("state")}}
-	http.Redirect(w, r, redirect+"?"+v.Encode(), http.StatusFound)
+	// Test fake: redirect_uri was checked above to be http://127.0.0.1:<port>/callback.
+	http.Redirect(w, r, redirect+"?"+v.Encode(), http.StatusFound) // nosemgrep: go.lang.security.injection.open-redirect.open-redirect
 }
 
 func (s *Server) redeem(w http.ResponseWriter, r *http.Request, f url.Values) {

@@ -117,6 +117,11 @@ unit (Linux) or a scheduled task (Windows).
 
 ## CI
 
+The console's setup snippets print the rule and organization as flags:
+`acog token --source github-actions --rule fdr_… --org org_…`. Environment variables
+work too, including the Anthropic SDK's `ANTHROPIC_FEDERATION_RULE_ID`,
+`ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_BASE_URL`.
+
 GitHub Actions (the job needs `permissions: id-token: write`):
 
 ```yaml

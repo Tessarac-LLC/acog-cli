@@ -31,7 +31,7 @@ func TestNormalizeGatewayURL(t *testing.T) {
 func TestResolveEnvOverridesAndDefaults(t *testing.T) {
 	f := &File{Profiles: map[string]Profile{"a": {GatewayURL: "https://g.example/gateway", OrgID: "org_1"}}, DefaultProfile: "a"}
 	t.Setenv("ACOG_PROFILE", "")
-	name, p, err := Resolve(f, "")
+	name, p, err := Resolve(f, "", Overrides{})
 	if err != nil || name != "a" || p.OrgID != "org_1" {
 		t.Fatalf("%s %+v %v", name, p, err)
 	}
@@ -40,17 +40,17 @@ func TestResolveEnvOverridesAndDefaults(t *testing.T) {
 	}
 	t.Setenv("ACOG_FEDERATION_RULE_ID", "fdr_env")
 	t.Setenv("ACOG_GATEWAY_URL", "https://other.example/")
-	_, p, _ = Resolve(f, "")
+	_, p, _ = Resolve(f, "", Overrides{})
 	if p.RuleID != "fdr_env" || p.GatewayURL != "https://other.example" {
 		t.Fatalf("env overrides: %+v", p)
 	}
 	t.Setenv("ACOG_GATEWAY_URL", "")
-	_, p, _ = Resolve(&File{Profiles: map[string]Profile{}}, "new")
+	_, p, _ = Resolve(&File{Profiles: map[string]Profile{}}, "new", Overrides{})
 	if p.GatewayURL != DefaultGatewayURL {
 		t.Fatal("default gateway")
 	}
 	for _, bad := range []string{"../x", "a/b", ".hidden"} {
-		if _, _, err := Resolve(f, bad); err == nil {
+		if _, _, err := Resolve(f, bad, Overrides{}); err == nil {
 			t.Fatalf("profile %q accepted", bad)
 		}
 	}
@@ -72,5 +72,54 @@ func TestSaveIsOwnerOnly(t *testing.T) {
 	di, _ := os.Stat(d.Config)
 	if fi.Mode().Perm() != 0o600 || di.Mode().Perm() != 0o700 {
 		t.Fatalf("modes file %v dir %v", fi.Mode().Perm(), di.Mode().Perm())
+	}
+}
+
+func TestC11_3Precedence(t *testing.T) {
+	for _, k := range []string{"ACOG_PROFILE", "ACOG_GATEWAY_URL", "ACOG_ORGANIZATION_ID", "ACOG_FEDERATION_RULE_ID",
+		"ANTHROPIC_BASE_URL", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_FEDERATION_RULE_ID"} {
+		t.Setenv(k, "")
+	}
+	empty := &File{Profiles: map[string]Profile{}}
+	prof := &File{Profiles: map[string]Profile{"default": {GatewayURL: "https://profile.example/gateway", OrgID: "org_p", RuleID: "fdr_p"}}}
+
+	// lowest: ANTHROPIC_* only
+	t.Setenv("ANTHROPIC_BASE_URL", "https://gateway.acog.example/anthropic/")
+	t.Setenv("ANTHROPIC_ORGANIZATION_ID", "org_a")
+	t.Setenv("ANTHROPIC_FEDERATION_RULE_ID", "fdr_a")
+	_, p, err := Resolve(empty, "", Overrides{})
+	if err != nil || p.GatewayURL != "https://gateway.acog.example" || p.OrgID != "org_a" || p.RuleID != "fdr_a" {
+		t.Fatalf("ANTHROPIC_* fallback: %+v %v", p, err)
+	}
+	// profile beats ANTHROPIC_*
+	_, p, _ = Resolve(prof, "", Overrides{})
+	if p.GatewayURL != "https://profile.example/gateway" || p.OrgID != "org_p" || p.RuleID != "fdr_p" {
+		t.Fatalf("profile: %+v", p)
+	}
+	// ACOG_* beats profile
+	t.Setenv("ACOG_GATEWAY_URL", "https://acogenv.example/gateway")
+	t.Setenv("ACOG_ORGANIZATION_ID", "org_e")
+	t.Setenv("ACOG_FEDERATION_RULE_ID", "fdr_e")
+	_, p, _ = Resolve(prof, "", Overrides{})
+	if p.GatewayURL != "https://acogenv.example/gateway" || p.OrgID != "org_e" || p.RuleID != "fdr_e" {
+		t.Fatalf("ACOG env: %+v", p)
+	}
+	// flags beat everything
+	_, p, _ = Resolve(prof, "", Overrides{GatewayURL: "https://flag.example/gateway", OrgID: "org_f", RuleID: "fdr_f"})
+	if p.GatewayURL != "https://flag.example/gateway" || p.OrgID != "org_f" || p.RuleID != "fdr_f" {
+		t.Fatalf("flags: %+v", p)
+	}
+}
+
+func TestAnthropicBaseURLNeverAnthropicAPI(t *testing.T) {
+	for _, k := range []string{"ACOG_PROFILE", "ACOG_GATEWAY_URL"} {
+		t.Setenv(k, "")
+	}
+	for _, v := range []string{"https://api.anthropic.com", "https://API.Anthropic.com/v1", "https://anthropic.com"} {
+		t.Setenv("ANTHROPIC_BASE_URL", v)
+		_, p, _ := Resolve(&File{Profiles: map[string]Profile{}}, "", Overrides{})
+		if p.GatewayURL != DefaultGatewayURL {
+			t.Fatalf("%s became the gateway: %s", v, p.GatewayURL)
+		}
 	}
 }

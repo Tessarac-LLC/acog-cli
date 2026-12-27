@@ -11,9 +11,10 @@ import (
 
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
 	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
+	"github.com/Tessarac-LLC/acog-cli/internal/jose"
 )
 
-const regRule = "fdr_reg1"
+const regRule = "fdr_reg1aaaaaaaaaaaaaaaaaa"
 
 func (f *fixture) enroll(t *testing.T) *RegState {
 	t.Helper()
@@ -220,5 +221,29 @@ func TestReEnrolRefusedWhileEnrolled(t *testing.T) {
 	f.enroll(t)
 	if _, err := Enroll(context.Background(), f.dirs, "p", f.cl, f.gw.NewEnrollmentCode(regRule), f.clk.Now()); err == nil {
 		t.Fatal("second enrolment over an existing lineage accepted")
+	}
+}
+
+func TestRuleFromCodeLayout(t *testing.T) {
+	f := newFixture(t)
+	code := f.gw.NewEnrollmentCode(regRule)
+	got, err := ruleFromCode(code)
+	if err != nil || got != regRule {
+		t.Fatalf("%q %v", got, err)
+	}
+	payload := func(rule string, n int) string {
+		b := []byte(strings.Repeat("c", 26) + rule + strings.Repeat("\x00", 8) + strings.Repeat("r", 16))
+		return "acog_enr_" + jose.B64().EncodeToString(b[:n]) + ".mac"
+	}
+	for name, c := range map[string]string{
+		"short payload": payload(regRule, 75),
+		"no fdr prefix": payload("xyz_reg1aaaaaaaaaaaaaaaaaa", 76),
+		"control bytes": payload("fdr_\x01eg1aaaaaaaaaaaaaaaaaa", 76),
+		"no mac":        strings.TrimSuffix(code, code[strings.Index(code, "."):]) + ".",
+		"wrong prefix":  strings.Replace(code, "acog_enr_", "acog_fat_", 1),
+	} {
+		if _, err := ruleFromCode(c); err == nil {
+			t.Fatalf("%s accepted", name)
+		}
 	}
 }

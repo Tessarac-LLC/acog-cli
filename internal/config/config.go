@@ -106,9 +106,25 @@ func Save(d Dirs, f *File) error {
 	return fsutil.WriteFileAtomic(d.path(), append(b, '\n'), 0o600)
 }
 
+// Overrides are per-command flags (contract C11.3: --gateway, --org, --rule).
+type Overrides struct {
+	GatewayURL string
+	OrgID      string
+	RuleID     string
+}
+
 // Resolve picks the profile name (flag, then ACOG_PROFILE, then the default,
-// then "default") and applies environment overrides.
-func Resolve(f *File, name string) (string, Profile, error) {
+// then "default") and applies, highest first (contract C11.3, with the
+// profile file slotted in as explicit configuration):
+//
+//	gateway: --gateway, ACOG_GATEWAY_URL, profile, ANTHROPIC_BASE_URL, the SaaS default
+//	org:     --org,     ACOG_ORGANIZATION_ID, profile, ANTHROPIC_ORGANIZATION_ID
+//	rule:    --rule,    ACOG_FEDERATION_RULE_ID, profile, ANTHROPIC_FEDERATION_RULE_ID
+//
+// ANTHROPIC_BASE_URL is used only when it is not Anthropic's own API (a token
+// or platform assertion must never be sent there), and a trailing /anthropic
+// (the gateway's native passthrough prefix) is removed.
+func Resolve(f *File, name string, o Overrides) (string, Profile, error) {
 	if name == "" {
 		name = os.Getenv("ACOG_PROFILE")
 	}
@@ -122,14 +138,24 @@ func Resolve(f *File, name string) (string, Profile, error) {
 		return "", Profile{}, fmt.Errorf("invalid profile name %q", name)
 	}
 	p := f.Profiles[name]
-	if v := os.Getenv("ACOG_GATEWAY_URL"); v != "" {
-		p.GatewayURL = v
+	pick := func(flag, env, profile, fallbackEnv string) string {
+		for _, v := range []string{flag, os.Getenv(env), profile} {
+			if v != "" {
+				return v
+			}
+		}
+		if fallbackEnv != "" {
+			return os.Getenv(fallbackEnv)
+		}
+		return ""
 	}
-	if v := os.Getenv("ACOG_ORGANIZATION_ID"); v != "" {
-		p.OrgID = v
-	}
-	if v := os.Getenv("ACOG_FEDERATION_RULE_ID"); v != "" {
-		p.RuleID = v
+	p.OrgID = pick(o.OrgID, "ACOG_ORGANIZATION_ID", p.OrgID, "ANTHROPIC_ORGANIZATION_ID")
+	p.RuleID = pick(o.RuleID, "ACOG_FEDERATION_RULE_ID", p.RuleID, "ANTHROPIC_FEDERATION_RULE_ID")
+	p.GatewayURL = pick(o.GatewayURL, "ACOG_GATEWAY_URL", p.GatewayURL, "")
+	if p.GatewayURL == "" {
+		if v := anthropicBase(os.Getenv("ANTHROPIC_BASE_URL")); v != "" {
+			p.GatewayURL = v
+		}
 	}
 	if v := os.Getenv("ACOG_AUDIENCE"); v != "" {
 		p.Audience = v
@@ -146,6 +172,24 @@ func Resolve(f *File, name string) (string, Profile, error) {
 	}
 	p.GatewayURL = gw
 	return name, p, nil
+}
+
+// anthropicBase turns ANTHROPIC_BASE_URL into a gateway base, or "" when it is
+// unset, unparsable, or Anthropic's own API.
+func anthropicBase(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	h := strings.ToLower(u.Hostname())
+	if h == "anthropic.com" || strings.HasSuffix(h, ".anthropic.com") {
+		return ""
+	}
+	u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/anthropic")
+	return u.String()
 }
 
 // NormalizeGatewayURL requires https (http only for loopback hosts, used by

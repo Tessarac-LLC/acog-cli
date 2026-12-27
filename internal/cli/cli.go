@@ -38,6 +38,14 @@ type App struct {
 
 	profileFlag string
 	storeFlag   string
+	over        config.Overrides
+}
+
+// targetFlags adds --gateway, --org and --rule (contract C11.3) to a command.
+func (a *App) targetFlags(c *cobra.Command) {
+	c.Flags().StringVar(&a.over.GatewayURL, "gateway", "", "gateway URL (else ACOG_GATEWAY_URL, the profile, ANTHROPIC_BASE_URL)")
+	c.Flags().StringVar(&a.over.OrgID, "org", "", "organization id org_… (else ACOG_ORGANIZATION_ID, the profile, ANTHROPIC_ORGANIZATION_ID)")
+	c.Flags().StringVar(&a.over.RuleID, "rule", "", "federation rule id fdr_… (else ACOG_FEDERATION_RULE_ID, the profile, ANTHROPIC_FEDERATION_RULE_ID)")
 }
 
 func (a *App) userAgent() string { return "acog/" + Version }
@@ -51,7 +59,7 @@ func (a *App) load() (string, config.Profile, error) {
 	if err != nil {
 		return "", config.Profile{}, err
 	}
-	return config.Resolve(f, a.profileFlag)
+	return config.Resolve(f, a.profileFlag, a.over)
 }
 
 func (a *App) store() (secrets.Store, error) {
@@ -87,7 +95,7 @@ func (a *App) manager(name string, p config.Profile, sourceSpec string) (*tokens
 		f = &tokens.RegisteredFetcher{Profile: name, Dirs: a.Dirs, Client: cl, Log: func(s string) { a.logf("%s", s) }}
 	default:
 		if p.OrgID == "" || p.RuleID == "" {
-			return nil, errors.New("this source needs the organization and federation rule ids: `acog configure --org … --rule …` or ACOG_ORGANIZATION_ID / ACOG_FEDERATION_RULE_ID")
+			return nil, errors.New("this source needs the organization and federation rule ids: --org … --rule … (or ACOG_ORGANIZATION_ID / ACOG_FEDERATION_RULE_ID, or `acog configure --org … --rule …`)")
 		}
 		f = &tokens.AssertionFetcher{Source: src, Audience: p.DefaultAudience(), RuleID: p.RuleID, OrgID: p.OrgID, Client: cl}
 	}
@@ -110,8 +118,12 @@ func (a *App) Root() *cobra.Command {
 	root.SetVersionTemplate(fmt.Sprintf("acog %s (commit %s, built %s)\n", Version, Commit, Date))
 	root.PersistentFlags().StringVar(&a.profileFlag, "profile", "", "profile name (default: ACOG_PROFILE, the configured default, or \"default\")")
 	root.PersistentFlags().StringVar(&a.storeFlag, "secret-store", "", "where secrets live: auto, keychain or file (default: ACOG_SECRET_STORE or auto)")
-	root.AddCommand(a.configureCmd(), a.loginCmd(), a.logoutCmd(), a.tokenCmd(), a.execCmd(),
-		a.proxyCmd(), a.enrollCmd(), a.statusCmd())
+	root.AddCommand(a.configureCmd())
+	for _, c := range []*cobra.Command{a.loginCmd(), a.logoutCmd(), a.tokenCmd(), a.execCmd(),
+		a.proxyCmd(), a.enrollCmd(), a.statusCmd()} {
+		a.targetFlags(c)
+		root.AddCommand(c)
+	}
 	return root
 }
 

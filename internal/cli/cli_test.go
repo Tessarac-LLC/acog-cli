@@ -28,7 +28,8 @@ func newHarness(t *testing.T) *harness {
 	t.Cleanup(gw.Close)
 	d := t.TempDir()
 	t.Setenv("ACOG_SECRET_STORE", "file") // never touch the developer's real keychain in tests
-	for _, k := range []string{"ACOG_PROFILE", "ACOG_GATEWAY_URL", "ACOG_ORGANIZATION_ID", "ACOG_FEDERATION_RULE_ID", "ACOG_AUDIENCE", "ACOG_SOURCE", "ACOG_ENROLLMENT_CODE"} {
+	for _, k := range []string{"ACOG_PROFILE", "ACOG_GATEWAY_URL", "ACOG_ORGANIZATION_ID", "ACOG_FEDERATION_RULE_ID", "ACOG_AUDIENCE", "ACOG_SOURCE", "ACOG_ENROLLMENT_CODE",
+		"ANTHROPIC_BASE_URL", "ANTHROPIC_ORGANIZATION_ID", "ANTHROPIC_FEDERATION_RULE_ID"} {
 		t.Setenv(k, "")
 	}
 	return &harness{gw: gw, dirs: config.Dirs{Config: d + "/cfg", State: d + "/state"}}
@@ -176,7 +177,7 @@ func TestEnrollFromStdinThenRegisteredToken(t *testing.T) {
 	if code, _, e := h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default"); code != 0 {
 		t.Fatal(e)
 	}
-	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9")+"\n", "enroll", "--code", "-")
+	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-")
 	if code != 0 {
 		t.Fatalf("enroll: %s", errOut)
 	}
@@ -201,7 +202,7 @@ func TestEnrollFromStdinThenRegisteredToken(t *testing.T) {
 func TestEnrollCodeOnArgvWarns(t *testing.T) {
 	h := newHarness(t)
 	h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default")
-	_, _, errOut := h.run(t, "", "enroll", "--code", h.gw.NewEnrollmentCode("fdr_r"))
+	_, _, errOut := h.run(t, "", "enroll", "--code", h.gw.NewEnrollmentCode("fdr_raaaaaaaaaaaaaaaaaaaaa"))
 	if !strings.Contains(errOut, "visible to other users") {
 		t.Fatalf("no argv warning: %s", errOut)
 	}
@@ -226,5 +227,29 @@ func TestFederatedSourceNeedsRuleAndOrg(t *testing.T) {
 	code, _, errOut := h.run(t, "", "token", "--source", "env:X")
 	if code == 0 || !strings.Contains(errOut, "--org") {
 		t.Fatalf("%d %s", code, errOut)
+	}
+}
+
+// Contract C11.3: the console prints `acog token --source <src> --rule … --org …`;
+// no profile is needed.
+func TestTokenFlagsWithoutProfile(t *testing.T) {
+	h := newHarness(t)
+	t.Setenv("ACOG_AUDIENCE", h.gw.Audience)
+	code, out, errOut := h.run(t, "", "token", "--source", "k8s:"+h.tokenFile(t),
+		"--gateway", h.gw.GatewayURL(), "--rule", h.gw.RuleID, "--org", h.gw.OrgID)
+	if code != 0 || !strings.HasPrefix(out, "acog_fat_") {
+		t.Fatalf("flags: %d %q %s", code, out, errOut)
+	}
+}
+
+func TestTokenFromAnthropicEnv(t *testing.T) {
+	h := newHarness(t)
+	t.Setenv("ACOG_AUDIENCE", h.gw.Audience)
+	t.Setenv("ANTHROPIC_BASE_URL", h.gw.GatewayURL()+"/anthropic")
+	t.Setenv("ANTHROPIC_FEDERATION_RULE_ID", h.gw.RuleID)
+	t.Setenv("ANTHROPIC_ORGANIZATION_ID", h.gw.OrgID)
+	code, out, errOut := h.run(t, "", "token", "--source", "k8s:"+h.tokenFile(t))
+	if code != 0 || !strings.HasPrefix(out, "acog_fat_") {
+		t.Fatalf("ANTHROPIC_* env: %d %q %s", code, out, errOut)
 	}
 }

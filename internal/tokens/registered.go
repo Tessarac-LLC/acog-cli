@@ -80,29 +80,30 @@ func saveRegState(d config.Dirs, profile string, s *RegState) error {
 	return fsutil.WriteFileAtomic(filepath.Join(regDir(d, profile), "state.json"), b, 0o600)
 }
 
+// ruleFromCode reads rule_id from an enrolment code (contract C1): the payload
+// is code_id bytes 0–26, rule_id 26–52 (26-byte ASCII ids), expiry 52–60,
+// random 60–76. The helper reads it only to bind its proof to the rule; the
+// server checks the MAC and everything else.
 func ruleFromCode(code string) (string, error) {
 	rest, ok := strings.CutPrefix(code, "acog_enr_")
-	payload, _, ok2 := strings.Cut(rest, ".")
-	if !ok || !ok2 {
+	payload, mac, ok2 := strings.Cut(rest, ".")
+	if !ok || !ok2 || mac == "" {
 		return "", errors.New("that is not an ACOG enrolment code (acog_enr_…)")
 	}
 	raw, err := jose.B64().DecodeString(payload)
-	if err != nil {
-		return "", errors.New("enrolment code is damaged")
+	if err != nil || len(raw) != 76 {
+		return "", errors.New("enrolment code is damaged or incomplete; copy it again from the console")
 	}
-	// payload: code_id ‖ rule_id ‖ expiry ‖ random (contract C1). The rule id is
-	// the fdr_… token in it; the server checks the MAC, the helper only needs
-	// the rule id to bind its proof to the rule.
-	s := string(raw)
-	i := strings.Index(s, "fdr_")
-	if i < 0 {
+	rule := string(raw[26:52])
+	if !strings.HasPrefix(rule, "fdr_") {
 		return "", errors.New("enrolment code names no federation rule")
 	}
-	j := i + 4
-	for j < len(s) && (s[j] == '_' || s[j] == '-' || (s[j] >= '0' && s[j] <= '9') || (s[j] >= 'a' && s[j] <= 'z') || (s[j] >= 'A' && s[j] <= 'Z')) {
-		j++
+	for _, c := range rule {
+		if c <= ' ' || c > '~' {
+			return "", errors.New("enrolment code is damaged")
+		}
 	}
-	return s[i:j], nil
+	return rule, nil
 }
 
 // Enroll generates a host key and registers it with a one-time code.
