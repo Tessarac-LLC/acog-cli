@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Command slsapredicate prints a SLSA v1 provenance predicate for the release
 // job that is running, from the GitHub Actions environment. cosign attest-blob
 // wraps it in an in-toto statement whose subject is each released file and

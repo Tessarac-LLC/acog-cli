@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package fakegw is an in-process stand-in for the ACOG gateway used by the
 // helper's tests: gateway-auth's token, authorize, revoke, enrol and rollover
-// endpoints (spec §4.2, §4.5, §4.6 and the CLI wire proposal) and the data
-// plane's token status and model routes (contract C4, C5).
+// endpoints (token exchange, sign-in and registered-key routes) and the data
+// plane's token status and model routes.
 //
 // It verifies what the real server must verify (DPoP proofs and nonces, PKCE,
 // refresh rotation with the lost-response rule, strict replay for registered
@@ -74,10 +77,10 @@ type Server struct {
 	// CodeSuffix is appended to issued authorization codes (opaque-code tests).
 	CodeSuffix string
 	// LostResponseWindow is how long a rotated refresh token may be
-	// re-presented (spec §4.5: 60 s). Tests set it to -1 to make any reuse fatal.
+	// re-presented (60 s). Tests set it to -1 to make any reuse fatal.
 	LostResponseWindow time.Duration
 	// RefuseRolloverResend refuses an idempotent re-send of an applied
-	// rollover (a stricter server than spec §4.6 requires).
+	// rollover (stricter than the protocol requires).
 	RefuseRolloverResend bool
 	// RefuseRollovers refuses every rollover.
 	RefuseRollovers bool
@@ -173,7 +176,7 @@ func (s *Server) PlatformAssertion(sub string, ttl time.Duration) string {
 }
 
 // NewEnrollmentCode returns a one-time code for the registered-key rule, in
-// the contract C1 layout: code_id[0:26] rule_id[26:52] expiry[52:60] random[60:76].
+// the enrolment code layout: code_id[0:26] rule_id[26:52] expiry[52:60] random[60:76].
 // ruleID must be a 26-byte id.
 func (s *Server) NewEnrollmentCode(ruleID string) string {
 	if len(ruleID) != 26 {
@@ -624,7 +627,7 @@ func (s *Server) refreshGrant(w http.ResponseWriter, r *http.Request, f url.Valu
 		return
 	}
 	if !rr.rotatedAt.IsZero() {
-		// re-presented rotated token: lost-response rule (spec §4.5), only with
+		// re-presented rotated token: lost-response rule, only with
 		// the same device key; any other reuse deletes the grant.
 		succ := s.refresh[rr.successor]
 		window := s.LostResponseWindow

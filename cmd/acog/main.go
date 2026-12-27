@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Command acog gets short-lived ACOG gateway tokens without a stored API key.
 package main
 

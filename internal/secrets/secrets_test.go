@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 package secrets
 
 import (
@@ -61,6 +64,6 @@ func TestOpenModes(t *testing.T) {
 
 func TestKindsUseContractVocabulary(t *testing.T) {
 	if (Keyring{}).Kind() != "keychain" || (Files{}).Kind() != "file" {
-		t.Fatal("storage kinds must be the C7.1 values keychain / file")
+		t.Fatal("storage kinds must be the values keychain / file the gateway accepts")
 	}
 }

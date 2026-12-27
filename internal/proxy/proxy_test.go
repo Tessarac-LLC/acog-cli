@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 package proxy
 
 import (
@@ -251,7 +254,7 @@ func TestSmugglingDoesNotBypassChecks(t *testing.T) {
 	}
 }
 
-// Spec §6: re-exchange and retry once on token_revoked, with the same body.
+// Re-exchange and retry once on token_revoked, with the same body.
 func TestRetryOnceOnRevoked(t *testing.T) {
 	r := newRig(t)
 	auth := map[string]string{"X-Api-Key": localKey}

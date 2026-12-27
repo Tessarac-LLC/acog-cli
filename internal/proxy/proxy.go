@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package proxy is `acog proxy`: a loopback injector for clients that can only
 // send a static API key (Cursor, Cline, Continue, Aider, Gemini CLI, Copilot
-// BYOK) and for pod sidecars (spec §6).
+// BYOK) and for pod sidecars.
 //
 // It is a local attack surface, so every request must pass, in order:
 //

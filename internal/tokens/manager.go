@@ -1,5 +1,8 @@
-// Package tokens turns a source into a valid ACOG access token, the way spec §6
-// describes `acog token`:
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
+// Package tokens turns a source into a valid ACOG access token for
+// `acog token`:
 //
 //   - a cached token is used until 60 s before it expires;
 //   - a cached token whose last check is older than 30 s is first checked with
@@ -7,7 +10,7 @@
 //     ("unavailable" keeps the cached token, which still dies on schedule);
 //   - one refresher per profile: an OS advisory lock is held around
 //     read-refresh-write; waiters block at most 8 s and then read the cache, and
-//     exit non-zero if it holds no valid token (spec §9);
+//     exit non-zero if it holds no valid token;
 //   - 429 and 5xx answers are retried with jittered backoff inside the deadline.
 package tokens
 
@@ -40,8 +43,8 @@ var (
 	// never held for long (a Retry-After longer than what is left ends the
 	// attempt instead of sleeping with the lock held).
 	FetchBudget = 10 * time.Second
-	// RevokedJitter spreads re-exchanges after a revocation or a store flush
-	// (spec §9), so a fleet does not re-exchange in the same instant.
+	// RevokedJitter spreads re-exchanges after a revocation or a store flush,
+	// so a fleet does not re-exchange in the same instant.
 	RevokedJitter = 2 * time.Second
 )
 

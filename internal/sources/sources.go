@@ -1,5 +1,8 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package sources obtains a platform-signed assertion (an OIDC ID token) for
-// `acog token --source …` (spec §6): GitHub Actions, GitLab CI, Kubernetes
+// `acog token --source …`: GitHub Actions, GitLab CI, Kubernetes
 // projected tokens, GCP and Azure metadata servers, AWS STS
 // GetWebIdentityToken, a file, or an environment variable.
 //
@@ -21,7 +24,7 @@ import (
 	"time"
 )
 
-// MaxAssertion is the gateway's assertion size limit (spec §4.2 step 1).
+// MaxAssertion is the gateway's assertion size limit.
 const MaxAssertion = 16 << 10
 
 // Source produces an assertion for a given audience.
@@ -34,9 +37,9 @@ type Source interface {
 type Kind int
 
 const (
-	KindAssertion  Kind = iota // platform or file/env assertion, exchanged per spec §4.2
-	KindSignin                 // developer sign-in refresh (spec §4.5)
-	KindRegistered             // registered host key (spec §4.6)
+	KindAssertion  Kind = iota // platform or file/env assertion, exchanged for a token
+	KindSignin                 // developer sign-in refresh
+	KindRegistered             // registered host key
 )
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)

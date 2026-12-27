@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 package tokens
 
 import (
@@ -20,7 +23,7 @@ import (
 	"github.com/Tessarac-LLC/acog-cli/internal/jose"
 )
 
-// Registered-key state on disk (spec §4.6). The host key is a software P-256
+// Registered-key state on disk. The host key is a software P-256
 // key in an owner-only file: <config>/registered/<profile>/{current,pending}.pem
 // plus state.json. Writes are fsynced and atomically renamed.
 
@@ -88,7 +91,7 @@ func saveRegState(d config.Dirs, profile string, s *RegState) error {
 	return fsutil.WriteFileAtomic(filepath.Join(regDir(d, profile), "state.json"), b, 0o600)
 }
 
-// ruleFromCode reads rule_id from an enrolment code (contract C1): the payload
+// ruleFromCode reads rule_id from an enrolment code: the payload
 // is code_id bytes 0–26, rule_id 26–52 (26-byte ASCII ids), expiry 52–60,
 // random 60–76. The helper reads it only to bind its proof to the rule; the
 // server checks the MAC and everything else.
@@ -262,7 +265,7 @@ func (r *RegisteredFetcher) Rollover(ctx context.Context) error {
 	return r.maybeRollover(ctx, st, true)
 }
 
-// maybeRollover implements spec §4.6 step 3: save the next key as pending
+// maybeRollover rolls the host key: save the next key as pending
 // (fsync, atomic rename), register it signed by the current key, and promote it
 // only after the server acknowledges. A pending key left by an interrupted run
 // is re-sent first; the server treats the same pending key as idempotent.

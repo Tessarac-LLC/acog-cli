@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package jose implements the small part of JOSE the helper needs: ES256 (P-256)
 // keys as JWKs, RFC 7638 thumbprints, and compact JWS signing and verification.
 //

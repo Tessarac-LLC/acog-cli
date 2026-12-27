@@ -1,4 +1,7 @@
-// Package login implements developer sign-in (spec §4.5): OAuth 2.1
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
+// Package login implements developer sign-in: OAuth 2.1
 // authorization code + PKCE with a loopback redirect (RFC 8252), the code bound
 // to a DPoP device key (RFC 9449 §10), first-party client "acog-cli".
 package login
@@ -30,7 +33,7 @@ type Options struct {
 	Profile string
 	Client  *gwclient.Client
 	Store   secrets.Store
-	// Resource is the protected resource (spec §4.5: https://<host>/gateway).
+	// Resource is the protected resource (https://<host>/gateway).
 	Resource string
 	// OpenBrowser opens the authorization URL; nil means print only.
 	OpenBrowser func(string) error
@@ -41,7 +44,7 @@ type Options struct {
 	// old files are deleted.
 	FallbackDir string
 	// Lock runs f holding the profile lock, so storing the new sign-in never
-	// interleaves with a refresher (spec §4.5: one refresher per profile).
+	// interleaves with a refresher (one refresher per profile).
 	// nil runs f directly (tests that do not exercise the race).
 	Lock func(f func() error) error
 }

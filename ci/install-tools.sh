@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Tessarac
+
 # Install pinned release tools into $BINDIR (default /usr/local/bin), checking each download
 # against the SHA-256 published by its project (recorded here when the pin was
 # chosen). Usage: ci/install-tools.sh <tool>... (goreleaser cosign gitleaks trivy crane)

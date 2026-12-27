@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Tessarac
+
 // Package gwclient talks to the ACOG gateway: the gateway-auth token, enrol,
 // rollover and revoke endpoints, and the data plane's token-status endpoint.
 //
@@ -28,7 +31,7 @@ import (
 // GrantJWTBearer is RFC 7523's grant type.
 const GrantJWTBearer = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 
-// ClientID is the first-party sign-in client (spec §4.5).
+// ClientID is the first-party sign-in client.
 const ClientID = "acog-cli"
 
 const maxBody = 64 << 10
@@ -291,7 +294,7 @@ func (c *Client) postDPoP(ctx context.Context, d *DPoP, path string, form url.Va
 	}
 }
 
-// RedeemCode redeems an authorization code (spec §4.5).
+// RedeemCode redeems an authorization code.
 func (c *Client) RedeemCode(ctx context.Context, d *DPoP, code, redirectURI, verifier, resource, keyStorage string) (*TokenResponse, error) {
 	form := url.Values{
 		"grant_type":    {"authorization_code"},
@@ -365,7 +368,7 @@ func (c *Client) Revoke(ctx context.Context, d *DPoP, refreshToken string) error
 	return nil
 }
 
-// Status values of GET /v1/token/status (contract C5).
+// Status values of GET /v1/token/status.
 const (
 	StatusActive      = "active"
 	StatusRevoked     = "revoked"
@@ -400,7 +403,7 @@ type EnrollRequest struct {
 	Code      string   `json:"code"`
 	PublicJWK jose.JWK `json:"public_jwk"`
 	Proof     string   `json:"proof"`
-	// KeyStorage is where the host key lives, in the C7.1 vocabulary.
+	// KeyStorage is where the host key lives, in the gateway's vocabulary.
 	KeyStorage string `json:"key_storage"`
 }
 
