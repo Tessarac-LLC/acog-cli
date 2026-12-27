@@ -1,0 +1,230 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Tessarac-LLC/acog-cli/internal/config"
+	"github.com/Tessarac-LLC/acog-cli/internal/fakegw"
+	"github.com/Tessarac-LLC/acog-cli/internal/sources"
+)
+
+type harness struct {
+	gw      *fakegw.Server
+	dirs    config.Dirs
+	execed  []string
+	execEnv []string
+}
+
+func newHarness(t *testing.T) *harness {
+	gw := fakegw.New()
+	t.Cleanup(gw.Close)
+	d := t.TempDir()
+	t.Setenv("ACOG_SECRET_STORE", "file") // never touch the developer's real keychain in tests
+	for _, k := range []string{"ACOG_PROFILE", "ACOG_GATEWAY_URL", "ACOG_ORGANIZATION_ID", "ACOG_FEDERATION_RULE_ID", "ACOG_AUDIENCE", "ACOG_SOURCE", "ACOG_ENROLLMENT_CODE"} {
+		t.Setenv(k, "")
+	}
+	return &harness{gw: gw, dirs: config.Dirs{Config: d + "/cfg", State: d + "/state"}}
+}
+
+func (h *harness) run(t *testing.T, stdin string, args ...string) (int, string, string) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	app := &App{Stdout: &out, Stderr: &errb, Stdin: strings.NewReader(stdin), Dirs: h.dirs,
+		SourceEnv: sources.DefaultEnv(),
+		OpenBrowser: func(u string) error {
+			go func() {
+				resp, err := http.Get(u)
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+			}()
+			return nil
+		},
+		Exec: func(path string, argv, env []string) error {
+			h.execed, h.execEnv = argv, env
+			return nil
+		}}
+	code := app.Run(context.Background(), args)
+	return code, out.String(), errb.String()
+}
+
+func (h *harness) configure(t *testing.T, extra ...string) {
+	args := append([]string{"configure", "--gateway", h.gw.GatewayURL(), "--org", h.gw.OrgID, "--rule", h.gw.RuleID,
+		"--audience", h.gw.Audience, "--default"}, extra...)
+	if code, _, e := h.run(t, "", args...); code != 0 {
+		t.Fatalf("configure: %s", e)
+	}
+}
+
+func (h *harness) tokenFile(t *testing.T) string {
+	p := filepath.Join(t.TempDir(), "jwt")
+	if err := os.WriteFile(p, []byte(h.gw.PlatformAssertion("sa", time.Hour)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestTokenPrintsOnlyTheToken(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	code, out, errOut := h.run(t, "", "token", "--source", "k8s:"+h.tokenFile(t))
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, errOut)
+	}
+	if !strings.HasPrefix(out, "acog_fat_") || strings.Count(out, "\n") != 1 || strings.Contains(strings.TrimSpace(out), " ") {
+		t.Fatalf("stdout must be exactly the token and a newline: %q", out)
+	}
+}
+
+func TestTokenFailureExitsNonZeroWithEmptyStdout(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	code, out, errOut := h.run(t, "", "token", "--source", "file:/nonexistent")
+	if code == 0 || out != "" || errOut == "" {
+		t.Fatalf("code %d stdout %q stderr %q", code, out, errOut)
+	}
+	// signed-out signin source
+	code, out, errOut = h.run(t, "", "token", "--source", "signin")
+	if code == 0 || out != "" || !strings.Contains(errOut, "acog login") {
+		t.Fatalf("signed out: code %d stdout %q stderr %q", code, out, errOut)
+	}
+}
+
+func TestLoginTokenLogout(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	code, _, errOut := h.run(t, "", "login")
+	if code != 0 {
+		t.Fatalf("login: %s", errOut)
+	}
+	if !strings.Contains(errOut, "stored in: owner-only files") {
+		t.Fatalf("storage location not reported: %s", errOut)
+	}
+	code, out, errOut := h.run(t, "", "token")
+	if code != 0 || !strings.HasPrefix(out, "acog_fat_") {
+		t.Fatalf("token after login: %d %q %s", code, out, errOut)
+	}
+	if h.gw.TokenCount() != 1 {
+		t.Fatalf("token after login should come from the cache seeded by login (mints %d)", h.gw.TokenCount())
+	}
+	code, out, _ = h.run(t, "", "status")
+	if code != 0 || !strings.Contains(out, "signed in:      true") {
+		t.Fatalf("status: %s", out)
+	}
+	code, _, errOut = h.run(t, "", "logout")
+	if code != 0 || !strings.Contains(errOut, "gateway ended the sign-in") {
+		t.Fatalf("logout: %s", errOut)
+	}
+	if code, _, _ := h.run(t, "", "token"); code == 0 {
+		t.Fatal("token still served after logout")
+	}
+}
+
+func TestExecSetsEnvAndDropsCompetingCredentials(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "should-be-dropped")
+	t.Setenv("ANTHROPIC_FEDERATION_RULE_ID", "fdr_other")
+	code, _, errOut := h.run(t, "", "exec", "--source", "k8s:"+h.tokenFile(t), "--", "sh", "-c", "true")
+	if code != 0 {
+		t.Fatalf("exec: %s", errOut)
+	}
+	if len(h.execed) != 3 || h.execed[0] != "sh" {
+		t.Fatalf("argv %v", h.execed)
+	}
+	env := strings.Join(h.execEnv, "\n")
+	for _, want := range []string{"ANTHROPIC_BASE_URL=" + h.gw.GatewayURL(), "OPENAI_BASE_URL=" + h.gw.GatewayURL() + "/v1",
+		"ANTHROPIC_API_KEY=acog_fat_", "OPENAI_API_KEY=acog_fat_", "ACOG_API_KEY=acog_fat_"} {
+		if !strings.Contains(env, want) {
+			t.Fatalf("missing %s", want)
+		}
+	}
+	for _, bad := range []string{"should-be-dropped", "fdr_other"} {
+		if strings.Contains(env, bad) {
+			t.Fatalf("competing credential %s passed to the child", bad)
+		}
+	}
+}
+
+// Scenario 4 (reboot): the proxy's local key is stable across runs, so a
+// client configured once keeps working.
+func TestProxyLocalKeyStable(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	_, k1, _ := h.run(t, "", "proxy", "--show-key")
+	_, k2, _ := h.run(t, "", "proxy", "--show-key")
+	if k1 == "" || k1 != k2 || !strings.HasPrefix(k1, "acogproxy_") {
+		t.Fatalf("local key not stable: %q %q", k1, k2)
+	}
+	code, _, errOut := h.run(t, "", "proxy", "--listen", "0.0.0.0:0")
+	if code == 0 || !strings.Contains(errOut, "loopback") {
+		t.Fatalf("non-loopback listen: %d %s", code, errOut)
+	}
+}
+
+func TestEnrollFromStdinThenRegisteredToken(t *testing.T) {
+	h := newHarness(t)
+	if code, _, e := h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default"); code != 0 {
+		t.Fatal(e)
+	}
+	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9")+"\n", "enroll", "--code", "-")
+	if code != 0 {
+		t.Fatalf("enroll: %s", errOut)
+	}
+	if strings.Contains(errOut, "visible to other users") {
+		t.Fatal("stdin code warned as if on argv")
+	}
+	// the profile now defaults to the registered source
+	code, out, errOut := h.run(t, "", "token")
+	if code != 0 || !strings.HasPrefix(out, "acog_fat_") {
+		t.Fatalf("registered token: %d %q %s", code, out, errOut)
+	}
+	code, out, _ = h.run(t, "", "status")
+	if code != 0 || !strings.Contains(out, "registered:     lineage lin_") {
+		t.Fatalf("status: %s", out)
+	}
+	code, _, errOut = h.run(t, "", "enroll", "--rollover")
+	if code != 0 || !strings.Contains(errOut, "rolled the host key") {
+		t.Fatalf("rollover: %d %s", code, errOut)
+	}
+}
+
+func TestEnrollCodeOnArgvWarns(t *testing.T) {
+	h := newHarness(t)
+	h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default")
+	_, _, errOut := h.run(t, "", "enroll", "--code", h.gw.NewEnrollmentCode("fdr_r"))
+	if !strings.Contains(errOut, "visible to other users") {
+		t.Fatalf("no argv warning: %s", errOut)
+	}
+}
+
+func TestConfigureRejectsBadInput(t *testing.T) {
+	h := newHarness(t)
+	for _, args := range [][]string{
+		{"configure", "--gateway", "http://insecure.example"},
+		{"configure", "--source", "bogus"},
+		{"configure", "--profile", "../x", "--gateway", "https://g.example"},
+	} {
+		if code, _, _ := h.run(t, "", args...); code == 0 {
+			t.Fatalf("%v accepted", args)
+		}
+	}
+}
+
+func TestFederatedSourceNeedsRuleAndOrg(t *testing.T) {
+	h := newHarness(t)
+	h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default")
+	code, _, errOut := h.run(t, "", "token", "--source", "env:X")
+	if code == 0 || !strings.Contains(errOut, "--org") {
+		t.Fatalf("%d %s", code, errOut)
+	}
+}

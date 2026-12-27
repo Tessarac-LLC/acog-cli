@@ -212,3 +212,13 @@ func (m *Manager) fetchWithRetry(ctx context.Context) (*gwclient.TokenResponse, 
 		backoff *= 2
 	}
 }
+
+// Seed caches a token obtained outside Get (the first token of a sign-in).
+func (m *Manager) Seed(t *gwclient.TokenResponse) error {
+	now := m.now()
+	return m.write(&Entry{Token: t.AccessToken, ExpiresAt: now.Add(time.Duration(t.ExpiresIn) * time.Second),
+		CheckedAt: now, Source: m.Fetcher.ID()})
+}
+
+// Clear deletes the cached token.
+func (m *Manager) Clear() { _ = os.Remove(m.cachePath()) }

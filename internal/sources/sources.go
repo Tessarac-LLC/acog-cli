@@ -34,9 +34,9 @@ type Source interface {
 type Kind int
 
 const (
-	KindAssertion Kind = iota // platform or file/env assertion, exchanged per spec §4.2
-	KindSignin                // developer sign-in refresh (spec §4.5)
-	KindRegistered            // registered host key (spec §4.6)
+	KindAssertion  Kind = iota // platform or file/env assertion, exchanged per spec §4.2
+	KindSignin                 // developer sign-in refresh (spec §4.5)
+	KindRegistered             // registered host key (spec §4.6)
 )
 
 var envName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,127}$`)

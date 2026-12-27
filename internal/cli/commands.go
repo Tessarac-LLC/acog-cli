@@ -1,0 +1,480 @@
+package cli
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/Tessarac-LLC/acog-cli/internal/config"
+	"github.com/Tessarac-LLC/acog-cli/internal/gwclient"
+	"github.com/Tessarac-LLC/acog-cli/internal/jose"
+	"github.com/Tessarac-LLC/acog-cli/internal/lock"
+	"github.com/Tessarac-LLC/acog-cli/internal/login"
+	"github.com/Tessarac-LLC/acog-cli/internal/proxy"
+	"github.com/Tessarac-LLC/acog-cli/internal/secrets"
+	"github.com/Tessarac-LLC/acog-cli/internal/sources"
+	"github.com/Tessarac-LLC/acog-cli/internal/tokens"
+)
+
+func (a *App) configureCmd() *cobra.Command {
+	var gw, org, rule, aud, src string
+	var setDefault bool
+	c := &cobra.Command{
+		Use:   "configure",
+		Short: "Create or update a profile",
+		Example: `  acog configure --gateway https://acog.tessarac.com/gateway
+  acog configure --profile ci --org org_123 --rule fdr_abc --source github-actions`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			f, err := config.Load(a.Dirs)
+			if err != nil {
+				return err
+			}
+			name := a.profileFlag
+			if name == "" {
+				name = "default"
+			}
+			if !config.ValidProfileName(name) {
+				return fmt.Errorf("invalid profile name %q", name)
+			}
+			p := f.Profiles[name]
+			fl := cmd.Flags()
+			if fl.Changed("gateway") {
+				n, err := config.NormalizeGatewayURL(gw)
+				if err != nil {
+					return err
+				}
+				p.GatewayURL = n
+			}
+			if fl.Changed("org") {
+				p.OrgID = org
+			}
+			if fl.Changed("rule") {
+				p.RuleID = rule
+			}
+			if fl.Changed("audience") {
+				p.Audience = aud
+			}
+			if fl.Changed("source") {
+				if _, _, err := sources.Parse(src, a.SourceEnv); err != nil {
+					return err
+				}
+				p.Source = src
+			}
+			f.Profiles[name] = p
+			if setDefault {
+				f.DefaultProfile = name
+			}
+			if err := config.Save(a.Dirs, f); err != nil {
+				return err
+			}
+			fmt.Fprintf(a.Stderr, "profile %q saved\n", name)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&gw, "gateway", "", "gateway URL, e.g. https://acog.tessarac.com/gateway")
+	c.Flags().StringVar(&org, "org", "", "ACOG organization id (federated sources)")
+	c.Flags().StringVar(&rule, "rule", "", "federation rule id fdr_… (federated sources)")
+	c.Flags().StringVar(&aud, "audience", "", "audience to request from the platform (default https://<host>/gateway/o/<org>)")
+	c.Flags().StringVar(&src, "source", "", "default token source for this profile")
+	c.Flags().BoolVar(&setDefault, "default", false, "make this the default profile")
+	return c
+}
+
+func (a *App) loginCmd() *cobra.Command {
+	var noBrowser bool
+	c := &cobra.Command{
+		Use:   "login",
+		Short: "Sign in with your browser (developer laptops)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			name, p, err := a.load()
+			if err != nil {
+				return err
+			}
+			st, err := a.store()
+			if err != nil {
+				return err
+			}
+			opts := login.Options{Profile: name, Client: gwclient.New(p.GatewayURL, a.userAgent()), Store: st,
+				Resource: p.GatewayURL, Out: a.Stderr}
+			if !noBrowser {
+				opts.OpenBrowser = a.OpenBrowser
+			}
+			t, err := login.Login(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			m, err := a.manager(name, p, "signin")
+			if err != nil {
+				return err
+			}
+			if err := m.Seed(t); err != nil {
+				a.logf("could not cache the first token: %v", err)
+			}
+			fmt.Fprintf(a.Stderr, "Signed in (profile %q). Device key and refresh token stored in: %s\n", name, st.Location())
+			return nil
+		},
+	}
+	c.Flags().BoolVar(&noBrowser, "no-browser", false, "print the sign-in URL instead of opening a browser")
+	return c
+}
+
+func (a *App) logoutCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "logout",
+		Short: "End the sign-in and delete local credentials",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			name, p, err := a.load()
+			if err != nil {
+				return err
+			}
+			st, err := a.store()
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), 15*time.Second)
+			defer cancel()
+			confirmed, err := login.Logout(ctx, name, gwclient.New(p.GatewayURL, a.userAgent()), st)
+			if m, merr := a.manager(name, p, "signin"); merr == nil {
+				m.Clear()
+			}
+			if err != nil {
+				return err
+			}
+			if confirmed {
+				fmt.Fprintln(a.Stderr, "Signed out; the gateway ended the sign-in.")
+			} else {
+				fmt.Fprintln(a.Stderr, "Local credentials deleted. The gateway could not be told; the sign-in ends when its refresh token expires.")
+			}
+			return nil
+		},
+	}
+}
+
+const sourceHelp = "token source: github-actions | gitlab:<VAR> | k8s:<path> | gcp | azure | aws | file:<path> | env:<VAR> | signin | registered"
+
+func (a *App) tokenCmd() *cobra.Command {
+	var source string
+	c := &cobra.Command{
+		Use:   "token",
+		Short: "Print a valid ACOG gateway token (for apiKeyHelper, auth.command, SDK callables)",
+		Long: `Print a valid ACOG gateway token on stdout and nothing else.
+
+The token is cached until 60 s before it expires; a cached token is checked with the
+gateway every 30 s and replaced at once if it was revoked. Exits non-zero, printing
+nothing on stdout, if no valid token can be obtained.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			name, p, err := a.load()
+			if err != nil {
+				return err
+			}
+			m, err := a.manager(name, p, source)
+			if err != nil {
+				return err
+			}
+			// Codex's auth.command is killed after timeout_ms (15 s recommended).
+			ctx, cancel := withTimeout(cmd.Context(), 14*time.Second)
+			defer cancel()
+			t, err := m.Get(ctx)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(a.Stdout, t)
+			return err
+		},
+	}
+	c.Flags().StringVar(&source, "source", "", sourceHelp)
+	return c
+}
+
+// execEnv builds the child environment: gateway URLs and the token for the
+// common SDKs, with competing credentials removed.
+func execEnv(base []string, gw, tok string) []string {
+	drop := map[string]bool{
+		"ANTHROPIC_AUTH_TOKEN": true, "ANTHROPIC_FEDERATION_RULE_ID": true, "ANTHROPIC_ORGANIZATION_ID": true,
+		"ANTHROPIC_IDENTITY_TOKEN_FILE": true, "ANTHROPIC_PROFILE": true, "ANTHROPIC_WORKSPACE_ID": true,
+		"ANTHROPIC_BASE_URL": true, "ANTHROPIC_API_KEY": true, "OPENAI_BASE_URL": true, "OPENAI_API_KEY": true,
+		"OPENAI_ORG_ID": true, "ACOG_API_KEY": true, "ACOG_BASE_URL": true,
+	}
+	var out []string
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if !drop[strings.ToUpper(k)] {
+			out = append(out, kv)
+		}
+	}
+	return append(out,
+		"ACOG_BASE_URL="+gw, "ACOG_API_KEY="+tok,
+		"ANTHROPIC_BASE_URL="+gw, "ANTHROPIC_API_KEY="+tok,
+		"OPENAI_BASE_URL="+gw+"/v1", "OPENAI_API_KEY="+tok,
+	)
+}
+
+func (a *App) execCmd() *cobra.Command {
+	var source string
+	c := &cobra.Command{
+		Use:   "exec [flags] -- <command> [args…]",
+		Short: "Run a short job with the gateway URL and a token in its environment",
+		Long: `Run a command with ACOG_BASE_URL/ACOG_API_KEY, ANTHROPIC_BASE_URL/ANTHROPIC_API_KEY and
+OPENAI_BASE_URL/OPENAI_API_KEY set to the gateway and a fresh token. The token is not
+refreshed while the command runs (5 to 15 minutes), so use it for short jobs; long-running
+programs should call ` + "`acog token`" + ` or use ` + "`acog proxy`" + `.`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			name, p, err := a.load()
+			if err != nil {
+				return err
+			}
+			m, err := a.manager(name, p, source)
+			if err != nil {
+				return err
+			}
+			ctx, cancel := withTimeout(cmd.Context(), 14*time.Second)
+			t, err := m.Get(ctx)
+			cancel()
+			if err != nil {
+				return err
+			}
+			path, err := exec.LookPath(args[0])
+			if err != nil {
+				return err
+			}
+			return a.Exec(path, args, execEnv(os.Environ(), p.GatewayURL, t))
+		},
+	}
+	c.Flags().StringVar(&source, "source", "", sourceHelp)
+	return c
+}
+
+const proxyKeyPrefix = "acogproxy_"
+
+// localProxyKey returns the stable local key, creating it once.
+func (a *App) localProxyKey(name, file string) (string, error) {
+	if file != "" {
+		b, err := os.ReadFile(file)
+		if err != nil {
+			return "", err
+		}
+		if fi, err := os.Stat(file); err == nil && fi.Mode().Perm()&0o077 != 0 {
+			return "", fmt.Errorf("%s must be readable by its owner only (chmod 600)", file)
+		}
+		k := strings.TrimSpace(string(b))
+		if len(k) < 32 {
+			return "", fmt.Errorf("%s holds a key shorter than 32 characters", file)
+		}
+		return k, nil
+	}
+	st, err := a.store()
+	if err != nil {
+		return "", err
+	}
+	b, err := st.Get(tokens.ProxyKeyItem(name))
+	if err == nil && len(b) >= 32 {
+		return string(b), nil
+	}
+	if err != nil && !errors.Is(err, secrets.ErrNotFound) {
+		return "", fmt.Errorf("read the proxy's local key from %s: %w", st.Location(), err)
+	}
+	k := proxyKeyPrefix + jose.RandomID(32)
+	if err := st.Set(tokens.ProxyKeyItem(name), []byte(k)); err != nil {
+		return "", fmt.Errorf("store the proxy's local key in %s: %w", st.Location(), err)
+	}
+	a.logf("created the proxy's local key in %s", st.Location())
+	return k, nil
+}
+
+func (a *App) proxyCmd() *cobra.Command {
+	var source, listen, keyFile string
+	var showKey bool
+	c := &cobra.Command{
+		Use:   "proxy",
+		Short: "Run a loopback proxy that adds ACOG tokens for clients that only take a static key",
+		Long: `Run a local proxy for clients that can only be given a fixed API key and base URL
+(Cline, Continue, Cursor, Aider, Gemini CLI, Copilot BYOK) and as a pod sidecar.
+
+Point the client at http://127.0.0.1:18787 (plus the path prefix it expects, e.g. /v1 for
+OpenAI-compatible clients) and give it the local key shown by --show-key as its API key.
+The proxy refuses requests without that key, requests from web pages (Origin header) or
+for other host names (DNS rebinding), CONNECT and absolute-form requests, and paths that
+try to leave the gateway. It strips the client's key and sends the request to your
+gateway with a fresh ACOG token, retrying once if that token was revoked.
+
+--listen unix:/path binds a Unix socket created with mode 0600 instead.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			name, p, err := a.load()
+			if err != nil {
+				return err
+			}
+			key, err := a.localProxyKey(name, keyFile)
+			if err != nil {
+				return err
+			}
+			if showKey {
+				_, err := fmt.Fprintln(a.Stdout, key)
+				return err
+			}
+			m, err := a.manager(name, p, source)
+			if err != nil {
+				return err
+			}
+			h, err := proxy.New(proxy.Options{Upstream: p.GatewayURL, LocalKey: key, Tokens: m,
+				Log: func(s string) { a.logf("%s", s) }})
+			if err != nil {
+				return err
+			}
+			ln, err := proxy.Listen(listen)
+			if err != nil {
+				return err
+			}
+			srv := proxy.Server(h)
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+			go func() {
+				<-ctx.Done()
+				sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(sctx)
+			}()
+			a.logf("proxy for %s listening on %s", p.GatewayURL, ln.Addr())
+			if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				return err
+			}
+			return nil
+		},
+	}
+	c.Flags().StringVar(&source, "source", "", sourceHelp)
+	c.Flags().StringVar(&listen, "listen", "127.0.0.1:18787", "loopback address, or unix:<path> for a 0600 Unix socket")
+	c.Flags().StringVar(&keyFile, "local-key-file", "", "read the local key from this 0600 file (sidecars) instead of the keychain")
+	c.Flags().BoolVar(&showKey, "show-key", false, "print the local key to configure in the client, then exit")
+	return c
+}
+
+func (a *App) enrollCmd() *cobra.Command {
+	var code string
+	var rollover bool
+	c := &cobra.Command{
+		Use:   "enroll",
+		Short: "Register this host's key with a one-time enrolment code (hosts without platform identity)",
+		Long: `Generate this host's key and register it with a one-time enrolment code from the console.
+
+Pass the code with --code -, which reads it from stdin, or in ACOG_ENROLLMENT_CODE; a code on
+the command line is visible to other users of the host while the command runs. After
+enrolment, ` + "`acog token --source registered`" + ` signs in with the host key, which is rolled daily.
+--rollover rolls the key now.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			name, p, err := a.load()
+			if err != nil {
+				return err
+			}
+			cl := gwclient.New(p.GatewayURL, a.userAgent())
+			ctx, cancel := withTimeout(cmd.Context(), 30*time.Second)
+			defer cancel()
+			if rollover {
+				r := &tokens.RegisteredFetcher{Profile: name, Dirs: a.Dirs, Client: cl, Log: func(s string) { a.logf("%s", s) }}
+				return a.withProfileLock(ctx, name, func() error { return r.Rollover(ctx) })
+			}
+			switch {
+			case code == "-":
+				line, err := bufio.NewReader(a.Stdin).ReadString('\n')
+				if err != nil && line == "" {
+					return errors.New("no enrolment code on stdin")
+				}
+				code = line
+			case code == "":
+				code = os.Getenv("ACOG_ENROLLMENT_CODE")
+			default:
+				a.logf("warning: a code on the command line is visible to other users of this host; prefer --code - or ACOG_ENROLLMENT_CODE")
+			}
+			if strings.TrimSpace(code) == "" {
+				return errors.New("an enrolment code is required (--code - to read it from stdin)")
+			}
+			var st *tokens.RegState
+			err = a.withProfileLock(ctx, name, func() error {
+				var e error
+				st, e = tokens.Enroll(ctx, a.Dirs, name, cl, code, time.Now())
+				return e
+			})
+			if err != nil {
+				return err
+			}
+			if p.Source == "" {
+				if f, err := config.Load(a.Dirs); err == nil {
+					pp := f.Profiles[name]
+					pp.Source = "registered"
+					if pp.GatewayURL == "" {
+						pp.GatewayURL = p.GatewayURL
+					}
+					f.Profiles[name] = pp
+					_ = config.Save(a.Dirs, f)
+				}
+			}
+			fmt.Fprintf(a.Stderr, "Enrolled: lineage %s of rule %s. Host key stored as an owner-only file in %s; it rolls every %s.\n",
+				st.LineageID, st.RuleID, a.Dirs.Config, time.Duration(st.RolloverInterval)*time.Second)
+			return nil
+		},
+	}
+	c.Flags().StringVar(&code, "code", "", "enrolment code, or - to read it from stdin")
+	c.Flags().BoolVar(&rollover, "rollover", false, "roll the host key now")
+	return c
+}
+
+func (a *App) withProfileLock(ctx context.Context, name string, f func() error) error {
+	lctx, cancel := context.WithTimeout(ctx, tokens.LockWait)
+	defer cancel()
+	l, err := lock.Acquire(lctx, tokens.LockPath(a.Dirs, name))
+	if err != nil {
+		return err
+	}
+	defer l.Release()
+	return f()
+}
+
+func (a *App) statusCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "status",
+		Short: "Show the profile, where credentials are stored, and enrolment state",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			name, p, err := a.load()
+			if err != nil {
+				return err
+			}
+			w := a.Stdout
+			fmt.Fprintf(w, "profile:        %s\ngateway:        %s\n", name, p.GatewayURL)
+			if p.OrgID != "" || p.RuleID != "" {
+				fmt.Fprintf(w, "organization:   %s\nrule:           %s\naudience:       %s\n", p.OrgID, p.RuleID, p.DefaultAudience())
+			}
+			src := p.Source
+			if src == "" {
+				src = "signin (default)"
+			}
+			fmt.Fprintf(w, "source:         %s\n", src)
+			if st, err := a.store(); err == nil {
+				_, kerr := st.Get(tokens.RefreshItem(name))
+				fmt.Fprintf(w, "signed in:      %v\nsecret storage: %s\n", kerr == nil, st.Location())
+			} else {
+				fmt.Fprintf(w, "secret storage: unavailable (%v)\n", err)
+			}
+			if rs, err := tokens.LoadRegState(a.Dirs, name); err == nil {
+				fmt.Fprintf(w, "registered:     lineage %s, rule %s, key %s… created %s\n",
+					rs.LineageID, rs.RuleID, rs.Kid[:8], rs.KeyCreatedAt.Format(time.RFC3339))
+			}
+			return nil
+		},
+	}
+}

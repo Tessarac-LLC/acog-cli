@@ -70,6 +70,8 @@ type Server struct {
 	Upstream []UpstreamReq
 	// UpstreamStatus overrides the data-plane answer once (0 = normal).
 	UpstreamStatus int
+	// AlwaysRevoked makes the data plane refuse every token as revoked.
+	AlwaysRevoked bool
 
 	dropRollover bool
 }
@@ -280,6 +282,9 @@ func (s *Server) handleDataPlane(w http.ResponseWriter, r *http.Request) {
 	s.Upstream = append(s.Upstream, UpstreamReq{Method: r.Method, Path: r.URL.Path, RawQuery: r.URL.RawQuery,
 		Header: r.Header.Clone(), Body: body, Token: tok})
 	status, reason := s.check(tok)
+	if s.AlwaysRevoked {
+		status, reason = 401, "token_revoked"
+	}
 	override := s.UpstreamStatus
 	s.UpstreamStatus = 0
 	s.mu.Unlock()
@@ -460,7 +465,6 @@ func (s *Server) exchange(w http.ResponseWriter, r *http.Request, js map[string]
 	tok, life := s.mint("")
 	s.writeToken(w, tok, life, "")
 }
-
 
 // verifyDPoP checks a DPoP proof and returns its key thumbprint. Caller holds mu.
 func (s *Server) verifyDPoP(w http.ResponseWriter, r *http.Request, htu string) (string, bool) {

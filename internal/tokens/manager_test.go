@@ -230,4 +230,6 @@ func TestPermanentRefusalNotRetried(t *testing.T) {
 	}
 }
 
-func statusCalls(g *fakegw.Server) int { return fakegw.Get(g, func(s *fakegw.Server) int { return s.StatusCalls }) }
+func statusCalls(g *fakegw.Server) int {
+	return fakegw.Get(g, func(s *fakegw.Server) int { return s.StatusCalls })
+}
