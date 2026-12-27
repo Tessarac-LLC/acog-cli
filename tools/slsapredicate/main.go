@@ -31,7 +31,7 @@ func build(get env, now time.Time) (map[string]any, error) {
 		return nil, fmt.Errorf("not running in GitHub Actions (missing %s)", strings.Join(missing, ", "))
 	}
 	server, repo, ref, sha := get("GITHUB_SERVER_URL"), get("GITHUB_REPOSITORY"), get("GITHUB_REF"), get("GITHUB_SHA")
-	wfRef := get("GITHUB_WORKFLOW_REF") // owner/repo/.github/workflows/ci.yml@refs/tags/v1.2.3
+	wfRef := get("GITHUB_WORKFLOW_REF") // owner/repo/.github/workflows/release.yml@refs/tags/v1.2.3
 	path, _, ok := strings.Cut(strings.TrimPrefix(wfRef, repo+"/"), "@")
 	if !ok || !strings.HasPrefix(path, ".github/workflows/") {
 		return nil, errors.New("GITHUB_WORKFLOW_REF is not this repository's workflow")

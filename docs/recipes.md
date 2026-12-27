@@ -112,13 +112,17 @@ requests without the key, so other users and websites cannot use it. The key is
 stored in your keychain and stays the same across restarts, so the tool keeps
 working after a reboot.
 
-On a machine other people also log in to, anyone can open a loopback TCP port. The
-proxy refuses them without the local key, but if another user grabs port 18787 before
-your proxy starts, your tool would send them the key. `acog proxy` stops with a
-warning when the port is taken; if you see it, run `acog proxy --rotate-key`, update
-your tools, and pick another `--listen` port. Where your tool can use a Unix socket,
-`acog proxy --listen unix:$HOME/.acog-proxy.sock` avoids the problem: the socket is
-created readable by you only.
+**On a machine other people also log in to, use the Unix socket:**
+`acog proxy --listen unix:$HOME/.acog-proxy.sock`. The socket is created readable by
+you only. On loopback TCP every local user can open the port; the proxy refuses
+anyone without the local key, and it refuses to start if another process already
+holds its port (that process would receive your prompts and the key). If you see
+"not starting: cannot listen on …", pick another port or the socket with `--listen`.
+If you suspect the key reached someone else, run `acog proxy --rotate-key` and update
+your tools.
+
+In a Kubernetes pod the sidecar shares only the pod's network namespace, so loopback
+TCP is fine there.
 
 To start it at login, run `acog proxy` from a launchd agent (macOS), a systemd user
 unit (Linux) or a scheduled task (Windows).

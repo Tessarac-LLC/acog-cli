@@ -1,51 +1,45 @@
-# acog CLI: CI on every push and pull request, release on tags.
-# Shared jobs (govulncheck, semgrep, gitleaks, hadolint, image build/scan/attest,
-# compliance attestation) come from Tessarac-LLC/pipelines at v2.
+# Checks on every push to main/develop and every pull request.
 #
-# Tags:
-#   vX.Y.Z-rc.N  pre-release on GitHub Releases: binaries, packages, signatures
-#                and provenance. No Homebrew cask update, no container image.
-#   vX.Y.Z       release: the above, plus the Homebrew cask pushed to
-#                Tessarac-LLC/homebrew-acog and the container image.
-# Winget manifests are generated and attached to every release; they are never
-# submitted to a package index from here.
+# Runs on GitHub-hosted runners and needs nothing outside this repository, so
+# it works the same when the repository is public (pull requests from forks
+# get a read-only token and no secrets). Every tool is pinned: actions by
+# commit SHA, downloads by SHA-256 (ci/install-tools.sh), images by digest,
+# Go tools through the Go checksum database.
 name: ci
 
 on:
   push:
     branches: [main, develop]
-    tags: ["v*"]
   pull_request:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  GOTOOLCHAIN: local
   GOWORK: "off"
-  # The job containers run as root over a workspace the runner owns: git (and so
-  # go build's VCS stamping) refuses it as "dubious ownership" without this.
-  GIT_CONFIG_COUNT: "1"
-  GIT_CONFIG_KEY_0: safe.directory
-  GIT_CONFIG_VALUE_0: "*"
+  GOTOOLCHAIN: local
 
 jobs:
-  vet:
-    name: vet
-    runs-on: ${{ vars.CI_RUNNER_K8S }}
+  test:
+    name: test
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    container:
-      image: golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50
-    env:
-      GOPATH: /tmp/go
+    permissions:
+      contents: read
     steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
       - name: gofmt
         run: |
           out="$(gofmt -l .)"
@@ -54,50 +48,81 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code -- go.mod go.sum
-      - name: vet and build for every release target
+      - name: vet and build every release target
         run: |
-          set -e
           for t in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             echo "== $t"
             GOOS="${t%/*}" GOARCH="${t#*/}" go vet ./...
             GOOS="${t%/*}" GOARCH="${t#*/}" CGO_ENABLED=0 go build -o /dev/null ./cmd/acog
           done
+      - name: go test -race
+        env:
+          ACOG_SECRET_STORE: file # never reach for a keychain on a runner
+        run: go test -race -count=1 -coverprofile=coverage.out ./...
+      - name: coverage
+        run: go tool cover -func=coverage.out | tail -1
+      - name: THIRD_PARTY_LICENSES.md is current
+        run: |
+          sh ci/third-party-licenses.sh "$RUNNER_TEMP/tpl.md"
+          diff -u THIRD_PARTY_LICENSES.md "$RUNNER_TEMP/tpl.md"
 
-  test:
-    name: test
-    needs: [vet]
-    runs-on: ${{ vars.CI_RUNNER_K8S }}
+  windows:
+    name: test (windows)
+    runs-on: windows-2025
     timeout-minutes: 20
-    container:
-      image: golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50
-    env:
-      GOPATH: /tmp/go
-      ACOG_SECRET_STORE: file # never reach for a keychain on a runner
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: go test -race
-        run: go test -race -count=1 -coverprofile=coverage.out ./...
-      - name: coverage
-        run: go tool cover -func=coverage.out | tail -1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: go test
+        env:
+          ACOG_SECRET_STORE: file
+        run: go test -count=1 ./...
+
+  macos:
+    name: test (macos)
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: go test
+        env:
+          ACOG_SECRET_STORE: file
+        run: go test -count=1 ./...
 
   release-config:
     name: release-config
-    needs: [vet]
-    runs-on: ${{ vars.CI_RUNNER_K8S }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    container:
-      image: golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50
-    env:
-      GOPATH: /tmp/go
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
       - name: install goreleaser
-        run: sh ci/install-tools.sh goreleaser
+        run: |
+          BINDIR="$RUNNER_TEMP/bin" sh ci/install-tools.sh goreleaser
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: goreleaser check and snapshot build (no signing, nothing published)
         env:
           TAP_GITHUB_TOKEN: unused
@@ -106,131 +131,81 @@ jobs:
           goreleaser release --snapshot --clean --skip=publish,sign
           ls -l dist
 
-  deps:
-    needs: [vet]
-    uses: Tessarac-LLC/pipelines/.github/workflows/deps-go.yml@v2
-    with:
-      go-image: golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50
-
-  semgrep:
-    needs: [vet]
-    uses: Tessarac-LLC/pipelines/.github/workflows/sast-semgrep.yml@v2
-    with:
-      language: golang
-
-  gitleaks:
-    needs: [vet]
-    uses: Tessarac-LLC/pipelines/.github/workflows/secrets-gitleaks.yml@v2
-
-  hadolint:
-    needs: [vet]
-    uses: Tessarac-LLC/pipelines/.github/workflows/lint-hadolint.yml@v2
-
-  release:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [test, release-config, deps, semgrep, gitleaks, hadolint]
-    runs-on: ${{ vars.CI_RUNNER_K8S }}
-    timeout-minutes: 45
+  image:
+    name: image (build and scan, not pushed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
-      contents: write # create the GitHub release
-      id-token: write # cosign keyless signing (Fulcio certificate for this workflow)
-    container:
-      image: golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50
-    env:
-      GOPATH: /tmp/go
+      contents: read
     steps:
-      - name: classify the tag
-        id: tag
-        shell: bash
-        env:
-          TAG: ${{ github.ref_name }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: hadolint
+        run: docker run --rm -i hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d < Dockerfile
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: build amd64 (loaded for the scan) and arm64 (cross-compiled)
         run: |
-          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
-          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-          elif [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "tag $TAG is neither vX.Y.Z nor vX.Y.Z-rc.N: refusing to release" >&2
-            exit 1
-          fi
+          docker buildx build --platform linux/amd64 --load -t acog:ci .
+          docker buildx build --platform linux/arm64 -t acog:ci-arm64 .
+          docker run --rm acog:ci --version
+      - name: trivy (fixable MEDIUM and above fail)
+        run: |
+          BINDIR="$RUNNER_TEMP/bin" sh ci/install-tools.sh trivy
+          "$RUNNER_TEMP/bin/trivy" image --exit-code 1 --severity MEDIUM,HIGH,CRITICAL --ignore-unfixed acog:ci
+
+  secrets:
+    name: secrets (gitleaks, full history)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: install goreleaser, cosign and slsapredicate
+      - name: gitleaks
         run: |
-          sh ci/install-tools.sh goreleaser cosign
-          go build -o /usr/local/bin/slsapredicate ./tools/slsapredicate
-      - name: token for the Homebrew tap (releases only)
-        if: steps.tag.outputs.prerelease == 'false'
-        id: tap
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+          BINDIR="$RUNNER_TEMP/bin" sh ci/install-tools.sh gitleaks
+          "$RUNNER_TEMP/bin/gitleaks" git --redact --exit-code 1 .
+
+  sast:
+    name: sast (semgrep)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          app-id: ${{ vars.CI_APP_ID }}
-          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
-          owner: ${{ github.repository_owner }}
-          repositories: homebrew-acog
-          permission-contents: write
-      - name: goreleaser release
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          # Pre-releases never push the cask (skip_upload: auto); the template still needs a value.
-          TAP_GITHUB_TOKEN: ${{ steps.tap.outputs.token || 'unused-for-prereleases' }}
-          STARTED_ON: ${{ steps.tag.outputs.started }}
-        run: goreleaser release --clean
+          persist-credentials: false
+      # MEDIUM and above (ERROR/WARNING) fail; reviewed false positives are
+      # suppressed inline with `nosemgrep: <rule>` and a reason.
+      - name: semgrep
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src \
+            semgrep/semgrep:1.188.0@sha256:6b9720fe4840fd9469f9189ce61a8cfa5ff6200c786e7ef5a822c3ec58f880c8 \
+            semgrep scan --metrics=off --config p/golang --config p/secrets --config p/github-actions \
+              --severity ERROR --severity WARNING --error .
 
-  # Container image, releases only (vX.Y.Z): built from source, scanned before
-  # it is published, then signed and attested like every Tessarac image.
-  # Runs only after the release job succeeded, which also validated the tag
-  # (vX.Y.Z; -rc.N pre-releases publish no image).
-  image:
-    if: >-
-      !cancelled() && github.event_name == 'push' && github.ref_type == 'tag'
-      && !contains(github.ref_name, '-') && needs.release.result == 'success'
-    needs: [release]
+  deps:
+    name: deps (govulncheck)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     permissions:
       contents: read
-      id-token: write
-    uses: Tessarac-LLC/pipelines/.github/workflows/image-build.yml@v2
-    with:
-      image: acog-cli
-      registry: public
-      build-args: |
-        VERSION=${{ github.ref_name }}
-        COMMIT=${{ github.sha }}
-    secrets:
-      SELFHOST_REGISTRY_PASSWORD: ${{ secrets.SELFHOST_REGISTRY_PASSWORD }}
-
-  image-scan:
-    needs: [image]
-    permissions:
-      contents: read
-      id-token: write
-    uses: Tessarac-LLC/pipelines/.github/workflows/container-scan.yml@v2
-    with:
-      refs: ${{ needs.image.outputs.ref }}
-    secrets:
-      SELFHOST_REGISTRY_PASSWORD: ${{ secrets.SELFHOST_REGISTRY_PASSWORD }}
-
-  image-attest:
-    needs: [image, image-scan]
-    permissions:
-      contents: read
-      id-token: write
-    uses: Tessarac-LLC/pipelines/.github/workflows/image-attest.yml@v2
-    with:
-      ref: ${{ needs.image.outputs.ref }}
-      started-on: ${{ needs.image.outputs.started }}
-      service: acog-cli
-    secrets:
-      SELFHOST_REGISTRY_PASSWORD: ${{ secrets.SELFHOST_REGISTRY_PASSWORD }}
-
-  compliance-attestation:
-    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
-    needs: [vet, test, release-config, semgrep, gitleaks, deps, hadolint, release]
-    uses: Tessarac-LLC/pipelines/.github/workflows/compliance-attestation.yml@v2
-    with:
-      scans: >-
-        {"sast": "sast-semgrep.yml", "secret_detection": "secrets-gitleaks.yml",
-        "dependency_scanning": "deps-go.yml"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: govulncheck (every reachable advisory fails)
+        run: |
+          for os in linux darwin windows; do
+            echo "== $os"
+            GOOS=$os go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+          done

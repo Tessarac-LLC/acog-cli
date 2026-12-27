@@ -272,8 +272,10 @@ func TestProxyBusyPortAndRotateKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer squat.Close()
+	// Owner decision (spec §6 as amended): refuse to start, exit non-zero, and
+	// name --listen.
 	code, _, errOut := h.run(t, "", "proxy", "--listen", squat.Addr().String())
-	if code == 0 || !strings.Contains(errOut, "--rotate-key") {
+	if code == 0 || !strings.Contains(errOut, "not starting") || !strings.Contains(errOut, "--listen") {
 		t.Fatalf("busy port: %d %s", code, errOut)
 	}
 	code, k2, _ := h.run(t, "", "proxy", "--rotate-key")

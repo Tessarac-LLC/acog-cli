@@ -381,11 +381,14 @@ gateway with a fresh ACOG token, retrying once if that token was revoked.
 				return err
 			}
 			ln, err := proxy.Listen(listen)
-			if errors.Is(err, syscall.EADDRINUSE) {
-				return fmt.Errorf("%w\n%s is already in use. If it is not another acog proxy you started, another program (possibly another user on this machine) holds the port, and any client that sent requests there may have handed it the local key: run `acog proxy --rotate-key`, update your clients, and choose another --listen port or a unix: socket", err, listen)
-			}
 			if err != nil {
-				return err
+				if strings.HasPrefix(listen, "unix:") {
+					return err
+				}
+				// Never fall back or carry on: whoever holds the port would
+				// receive the client's prompts and its local key.
+				return fmt.Errorf("not starting: cannot listen on %s (%v). Another process may hold that port. "+
+					"Choose another port, or a Unix socket, with --listen (for example --listen 127.0.0.1:18788 or --listen unix:$HOME/.acog-proxy.sock)", listen, err)
 			}
 			srv := proxy.Server(h)
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)

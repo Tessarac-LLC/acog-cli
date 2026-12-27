@@ -1,0 +1,234 @@
+# Release on a tag.
+#
+#   vX.Y.Z-rc.N  pre-release on GitHub Releases (from develop or main): binaries,
+#                .deb/.rpm, checksums, signatures and provenance. No Homebrew
+#                update, no container image.
+#   vX.Y.Z       release (from main only): the above, plus the Homebrew cask
+#                pushed to Tessarac-LLC/homebrew-acog and the container image
+#                docker.io/tessarac/acog tagged <sha8>, X.Y.Z and (when it is
+#                the highest version) latest.
+#
+# Every release file and the image are signed keylessly with cosign by this
+# workflow's GitHub OIDC identity
+# (https://github.com/Tessarac-LLC/acog-cli/.github/workflows/release.yml@refs/tags/<tag>)
+# and carry a SLSA v1 provenance attestation. Winget manifests are generated
+# and attached; they are never submitted to a package index from here.
+#
+# The publishing jobs run in the `release` environment.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GOWORK: "off"
+  GOTOOLCHAIN: local
+  IMAGE: docker.io/tessarac/acog
+  STAGING: ghcr.io/tessarac-llc/acog-staging
+
+jobs:
+  verify:
+    name: release / verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      version: ${{ steps.tag.outputs.version }}
+      started: ${{ steps.tag.outputs.started }}
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: The tag is a release version on the right branch
+        id: tag
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          if [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+              { echo "::error::release $TAG is not on main"; exit 1; }
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          elif [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+)$ ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
+              git merge-base --is-ancestor "$GITHUB_SHA" origin/develop ||
+              { echo "::error::pre-release $TAG is on neither main nor develop"; exit 1; }
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::$TAG is neither vX.Y.Z nor vX.Y.Z-rc.N"; exit 1
+          fi
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: tests
+        env:
+          ACOG_SECRET_STORE: file
+        run: go test -race -count=1 ./...
+
+  binaries:
+    name: release / binaries
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # cosign keyless signing (Fulcio certificate for this workflow)
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: install goreleaser, cosign and slsapredicate
+        run: |
+          BINDIR="$RUNNER_TEMP/bin" sh ci/install-tools.sh goreleaser cosign
+          go build -o "$RUNNER_TEMP/bin/slsapredicate" ./tools/slsapredicate
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: token for the Homebrew tap (releases only)
+        if: needs.verify.outputs.prerelease == 'false'
+        id: tap
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.CI_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: homebrew-acog
+          permission-contents: write
+      - name: goreleaser release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # Pre-releases never push the cask (skip_upload: auto); the template still needs a value.
+          TAP_GITHUB_TOKEN: ${{ steps.tap.outputs.token || 'unused-for-prereleases' }}
+          STARTED_ON: ${{ needs.verify.outputs.started }}
+        run: goreleaser release --clean
+
+  image:
+    name: release / image
+    needs: [verify, binaries]
+    if: needs.verify.outputs.prerelease == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: release
+    permissions:
+      contents: read
+      packages: write # stage the image in ghcr.io before it is scanned
+      id-token: write # cosign keyless signing and attestation
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: tools
+        run: |
+          BINDIR="$RUNNER_TEMP/bin" sh ci/install-tools.sh cosign trivy crane
+          go build -o "$RUNNER_TEMP/bin/slsapredicate" ./tools/slsapredicate
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      # Docker Hub creates a repository on first push with the account's
+      # default visibility; a private one would make the release unpullable.
+      - name: docker.io/tessarac/acog exists and is public
+        run: |
+          public="$(curl -fsS https://hub.docker.com/v2/namespaces/tessarac/repositories/acog | jq -r .is_private)" ||
+            { echo "::error::docker.io/tessarac/acog does not exist; create it as a public repository first"; exit 1; }
+          [ "$public" = false ] || { echo "::error::docker.io/tessarac/acog is private"; exit 1; }
+      - name: log in to ghcr.io (staging) and Docker Hub
+        env:
+          ACTOR: ${{ github.actor }}
+          GH_TOKEN: ${{ github.token }}
+          HUB_USER: ${{ vars.SELFHOST_REGISTRY_USER }}
+          HUB_PASSWORD: ${{ secrets.SELFHOST_REGISTRY_PASSWORD }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
+          echo "$GH_TOKEN" | crane auth login ghcr.io -u "$ACTOR" --password-stdin
+          echo "$HUB_PASSWORD" | crane auth login index.docker.io -u "$HUB_USER" --password-stdin
+      # Nothing reaches docker.io until this exact image has passed the scan:
+      # build to a staging repository, scan both platforms by digest, then copy
+      # the scanned digest (crane copies manifests and blobs byte for byte).
+      - name: build and stage
+        id: build
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          sha8="${GITHUB_SHA:0:8}"
+          staged="$STAGING:$sha8-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          docker buildx build --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+            --build-arg VERSION="$VERSION" --build-arg COMMIT="$GITHUB_SHA" \
+            --build-arg BUILD_DATE="$(git log -1 --format=%cI)" \
+            --push -t "$staged" .
+          digest="$(crane digest "$staged")"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "staged=$STAGING@$digest" >> "$GITHUB_OUTPUT"
+      - name: scan (fixable MEDIUM and above fail)
+        env:
+          STAGED: ${{ steps.build.outputs.staged }}
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ github.token }}
+        run: |
+          for p in linux/amd64 linux/arm64; do
+            echo "== $p"
+            trivy image --platform "$p" --exit-code 1 --severity MEDIUM,HIGH,CRITICAL --ignore-unfixed "$STAGED"
+          done
+      - name: publish sha, version and latest tags
+        env:
+          STAGED: ${{ steps.build.outputs.staged }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          sha8="${GITHUB_SHA:0:8}"
+          # Version tags are immutable: an existing tag must already be this digest.
+          if existing="$(crane digest "$IMAGE:$VERSION" 2>/dev/null)"; then
+            [ "$existing" = "$DIGEST" ] || { echo "::error::$IMAGE:$VERSION already exists with $existing"; exit 1; }
+          fi
+          crane copy "$STAGED" "$IMAGE:$sha8"
+          crane tag "$IMAGE@$DIGEST" "$VERSION"
+          [ "$(crane digest "$IMAGE:$VERSION")" = "$DIGEST" ] || { echo "::error::published digest differs"; exit 1; }
+          highest="$( (crane ls "$IMAGE"; echo "$VERSION") | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          if [ "$highest" = "$VERSION" ]; then
+            crane tag "$IMAGE@$DIGEST" latest
+            echo "latest -> $VERSION"
+          else
+            echo "latest stays on $highest"
+          fi
+          echo "published $IMAGE@$DIGEST as $sha8 and $VERSION" >> "$GITHUB_STEP_SUMMARY"
+      - name: sign and attest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          STARTED_ON: ${{ needs.verify.outputs.started }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "$IMAGE@$DIGEST"
+          slsapredicate > "$RUNNER_TEMP/predicate.json"
+          cosign attest --yes --type slsaprovenance1 --predicate "$RUNNER_TEMP/predicate.json" "$IMAGE@$DIGEST"
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
