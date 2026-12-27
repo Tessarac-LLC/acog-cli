@@ -263,3 +263,13 @@ func TestDeniedConsentDescriptionSanitized(t *testing.T) {
 		t.Fatalf("escape sequence reached the error: %q", err)
 	}
 }
+
+// The authorization code is opaque: whatever the gateway returns (here with
+// "_", "-" and characters that need URL escaping) goes back verbatim.
+func TestAuthorizationCodeIsOpaque(t *testing.T) {
+	e := setup(t)
+	e.gw.Set(func(s *fakegw.Server) { s.CodeSuffix = "+/=%&?# " })
+	if tok := e.login(t); !strings.HasPrefix(tok.AccessToken, "acog_fat_") {
+		t.Fatal("no token")
+	}
+}

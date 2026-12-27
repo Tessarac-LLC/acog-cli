@@ -71,6 +71,8 @@ type Server struct {
 	Upstream []UpstreamReq
 	// UpstreamStatus overrides the data-plane answer once (0 = normal).
 	UpstreamStatus int
+	// CodeSuffix is appended to issued authorization codes (opaque-code tests).
+	CodeSuffix string
 	// LostResponseWindow is how long a rotated refresh token may be
 	// re-presented (spec §4.5: 60 s). Tests set it to -1 to make any reuse fatal.
 	LostResponseWindow time.Duration
@@ -557,7 +559,10 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad authorize request", 400)
 		return
 	}
-	c := jose.RandomID(16)
+	// The real gateway's codes are self-authenticating: acog_gac_<base62>_<base64url MAC>
+	// (the MAC holds "_" and "-"); CodeSuffix lets a test add characters that
+	// need URL escaping. The helper must treat the code as opaque.
+	c := "acog_gac_" + strings.NewReplacer("-", "a", "_", "b").Replace(jose.RandomID(16)) + "_" + jose.RandomID(32) + "-_" + s.CodeSuffix
 	s.mu.Lock()
 	s.codes[c] = &code{challenge: q.Get("code_challenge"), redirect: redirect, jkt: q.Get("dpop_jkt"),
 		resource: q.Get("resource"), expires: s.Now().Add(60 * time.Second)}
