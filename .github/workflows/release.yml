@@ -4,12 +4,19 @@
 # Release on a tag.
 #
 #   vX.Y.Z-rc.N  pre-release on GitHub Releases (from develop or main): binaries,
-#                .deb/.rpm, checksums, signatures and provenance. No Homebrew
-#                update, no container image.
-#   vX.Y.Z       release (from main only): the above, plus the Homebrew cask
+#                .deb/.rpm, the source archive, checksums, signatures and
+#                provenance, plus the Homebrew formula as a release file for
+#                testing. No tap update, no container image.
+#   vX.Y.Z       release (from main only): the above, plus the Homebrew formula
 #                pushed to Tessarac-LLC/homebrew-tap and the container image
 #                docker.io/tessarac/acog tagged <sha8>, X.Y.Z and (when it is
 #                the highest version) latest.
+#
+# macOS: the formula builds acog from the signed source archive on the user's
+# Mac. Prebuilt macOS binaries and the Homebrew cask are added only when the
+# five Developer ID signing and notarization secrets are set; with none of
+# them, no macOS binary is built (no unsigned macOS binary ever ships), and the
+# release notes say so. A partial set fails the release.
 #
 # Every release file and the image are signed keylessly with cosign by this
 # workflow's GitHub OIDC identity
@@ -123,11 +130,11 @@ jobs:
           repositories: homebrew-tap
           permission-contents: write
       # macOS: Developer ID signing and Apple notarization (.goreleaser.yaml
-      # `notarize`). A release without them would ship a binary Gatekeeper
-      # blocks, so a full release refuses to start; a pre-release notarizes only
-      # when the secrets are present.
-      - name: macOS signing and notarization secrets are set (releases)
-        if: needs.verify.outputs.prerelease == 'false'
+      # `notarize`) need all five secrets. All five: prebuilt macOS binaries,
+      # notarized, and the cask. None: no macOS binary is built (the formula
+      # covers macOS). Some but not all: a mistake, so the release stops.
+      - name: macOS signing and notarization secrets are all set or all absent
+        id: macos
         env:
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
           MACOS_SIGN_PASSWORD: ${{ secrets.MACOS_SIGN_PASSWORD }}
@@ -135,9 +142,16 @@ jobs:
           MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
         run: |
+          set=0
           for v in MACOS_SIGN_P12 MACOS_SIGN_PASSWORD MACOS_NOTARY_ISSUER_ID MACOS_NOTARY_KEY_ID MACOS_NOTARY_KEY; do
-            [ -n "$(printenv "$v")" ] || { echo "::error::secret $v is not set in the release environment"; exit 1; }
+            [ -n "$(printenv "$v")" ] && set=$((set + 1))
           done
+          case $set in
+            5) echo "binaries=true" >> "$GITHUB_OUTPUT" ;;
+            0) echo "binaries=false" >> "$GITHUB_OUTPUT"
+               echo "::notice::no macOS signing secrets: no prebuilt macOS binaries or cask; macOS installs with the Homebrew formula" ;;
+            *) echo "::error::$set of the 5 macOS signing and notarization secrets are set; set all five or none"; exit 1 ;;
+          esac
       - name: goreleaser release
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -148,15 +162,92 @@ jobs:
           MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
           # Pre-releases never push the cask (skip_upload: auto); the template still needs a value.
           TAP_GITHUB_TOKEN: ${{ steps.tap.outputs.token || 'unused-for-prereleases' }}
+          MACOS_BINARIES: ${{ steps.macos.outputs.binaries }}
           STARTED_ON: ${{ needs.verify.outputs.started }}
           # Release exactly the pushed tag, even if an rc tag shares the commit.
           GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
         run: |
-          # Unset (not empty) when absent, so `isEnvSet` in .goreleaser.yaml skips notarizing.
-          if [ -z "${MACOS_SIGN_P12:-}" ]; then
+          skip=""
+          if [ "$MACOS_BINARIES" != true ]; then
+            # Unset (not empty), so `isEnvSet` in .goreleaser.yaml skips the
+            # darwin build and adds the macOS note to the release notes; no
+            # cask without darwin archives.
             unset MACOS_SIGN_P12 MACOS_SIGN_PASSWORD MACOS_NOTARY_ISSUER_ID MACOS_NOTARY_KEY_ID MACOS_NOTARY_KEY
+            skip="--skip=homebrew"
           fi
-          goreleaser release --clean
+          goreleaser release --clean $skip
+
+  # The Homebrew formula: written from the released source archive, checked
+  # with brew style and audit, built and tested on macOS, then attached to a
+  # pre-release or pushed to the tap for a release.
+  formula:
+    name: release / homebrew formula
+    needs: [verify, binaries]
+    runs-on: macos-15
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write # attach the formula to a pre-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: write the formula from the released source archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          src="acog_${version}_source.tar.gz"
+          mkdir -p "$RUNNER_TEMP/rel"
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/rel" -p "$src" -p "acog_${version}_SHA256SUMS"
+          (cd "$RUNNER_TEMP/rel" && grep " $src\$" "acog_${version}_SHA256SUMS" | shasum -a 256 -c -)
+          sha="$(shasum -a 256 "$RUNNER_TEMP/rel/$src" | cut -d' ' -f1)"
+          # GoReleaser's {{ .CommitDate }}: the commit date in UTC, RFC 3339.
+          date="$(TZ=UTC git log -1 --date=format-local:%Y-%m-%dT%H:%M:%SZ --format=%cd "$GITHUB_SHA")"
+          sh ci/brew-formula.sh "$TAG" "$sha" "$GITHUB_SHA" "$date" > "$RUNNER_TEMP/acog.rb"
+          cat "$RUNNER_TEMP/acog.rb"
+          echo "SRC=$RUNNER_TEMP/rel/$src" >> "$GITHUB_ENV"
+      - name: brew style, audit, install and test
+        env:
+          PRERELEASE: ${{ needs.verify.outputs.prerelease }}
+        run: |
+          # A release is public, so --new (which also checks the URLs) applies;
+          # a pre-release may be on a private repository.
+          new=""
+          [ "$PRERELEASE" = false ] && new=--new
+          ci/check-formula.sh "$RUNNER_TEMP/acog.rb" "$SRC" $new
+      - name: attach the formula to the pre-release
+        if: needs.verify.outputs.prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release upload "$TAG" "$RUNNER_TEMP/acog.rb" -R "$GITHUB_REPOSITORY" --clobber
+      - name: token for the Homebrew tap (releases only)
+        if: needs.verify.outputs.prerelease == 'false'
+        id: tap
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ vars.CI_APP_ID }}
+          private-key: ${{ secrets.CI_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: homebrew-tap
+          permission-contents: write
+      # Through the contents API, so GitHub signs the commit.
+      - name: push the formula to Tessarac-LLC/homebrew-tap
+        if: needs.verify.outputs.prerelease == 'false'
+        env:
+          GH_TOKEN: ${{ steps.tap.outputs.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          api=repos/Tessarac-LLC/homebrew-tap/contents/Formula/acog.rb
+          old="$(gh api "$api?ref=main" --jq .sha 2>/dev/null || true)"
+          args=(-X PUT "$api" -f message="acog $TAG" -f branch=main -f content="$(base64 < "$RUNNER_TEMP/acog.rb" | tr -d '\n')")
+          [ -n "$old" ] && args+=(-f sha="$old")
+          gh api "${args[@]}" --jq .commit.html_url
 
   image:
     name: release / image

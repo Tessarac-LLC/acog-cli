@@ -5,6 +5,7 @@ package main
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -30,12 +31,20 @@ func TestPublishedNames(t *testing.T) {
 			t.Errorf("release.yml lacks %q", want)
 		}
 	}
-	for _, want := range []string{"brew install --cask tessarac-llc/tap/acog", "docker.io/tessarac/acog"} {
+	formula := read("../../ci/brew-formula.sh")
+	for _, want := range []string{"brew install tessarac-llc/tap/acog", "docker.io/tessarac/acog"} {
 		if !strings.Contains(readme, want) {
 			t.Errorf("README lacks %q", want)
 		}
 	}
-	for name, s := range map[string]string{"goreleaser": gr, "release.yml": rel, "README": readme} {
+	// macOS installs build from source until the notarized cask ships.
+	if strings.Contains(readme, "brew install --cask") {
+		t.Error("README still tells users to install the cask")
+	}
+	if !strings.Contains(rel, "repos/Tessarac-LLC/homebrew-tap/contents/Formula/acog.rb") {
+		t.Error("release.yml does not push the formula to the tap")
+	}
+	for name, s := range map[string]string{"goreleaser": gr, "release.yml": rel, "README": readme, "brew-formula.sh": formula} {
 		for _, stale := range []string{"homebrew-acog", "tessarac/acog/acog", "acog-cli:"} {
 			if strings.Contains(s, stale) {
 				t.Errorf("%s still names %q", name, stale)
@@ -45,9 +54,9 @@ func TestPublishedNames(t *testing.T) {
 }
 
 // macOSTrustProblems lists what would let a macOS binary reach users without
-// Apple's checks: the cask clearing the quarantine flag itself, notarization
-// not configured, or a full release able to run without the notarization
-// secrets.
+// Apple's checks: the cask clearing the quarantine flag itself, a macOS build
+// that runs without the signing secrets, notarization not configured, or a
+// release that runs with only some of the secrets.
 func macOSTrustProblems(goreleaser, release string) []string {
 	var problems []string
 	for _, bad := range []string{"com.apple.quarantine", "install_steps", "postflight"} {
@@ -55,23 +64,38 @@ func macOSTrustProblems(goreleaser, release string) []string {
 			problems = append(problems, ".goreleaser.yaml: the cask must not touch quarantine ("+bad+")")
 		}
 	}
-	for _, want := range []string{"notarize:\n  macos:\n    - ids: [acog]", `isEnvSet "MACOS_SIGN_P12"`, "wait: true"} {
+	for _, want := range []string{
+		"  - id: acog-darwin\n    skip: '{{ not (isEnvSet \"MACOS_SIGN_P12\") }}'",
+		"notarize:\n  macos:\n    - ids: [acog-darwin]",
+		"wait: true",
+		"homebrew_casks:\n  - name: acog\n    ids: [acog-darwin]",
+	} {
 		if !strings.Contains(goreleaser, want) {
 			problems = append(problems, ".goreleaser.yaml lacks "+want)
 		}
 	}
-	_, guard, ok := strings.Cut(release, "- name: macOS signing and notarization secrets are set (releases)\n")
+	// darwin is built only by the build that is skipped without the secrets.
+	if m := regexp.MustCompile(`goos: \[[^\]]*darwin`).FindAllString(goreleaser, -1); len(m) != 1 || m[0] != "goos: [darwin" {
+		problems = append(problems, ".goreleaser.yaml: darwin must be built only by acog-darwin")
+	}
+	_, guard, ok := strings.Cut(release, "- name: macOS signing and notarization secrets are all set or all absent\n")
 	if !ok {
 		return append(problems, "release.yml: no secrets guard step")
 	}
 	guard, _, _ = strings.Cut(guard, "\n      - name:")
-	if !strings.Contains(guard, "if: needs.verify.outputs.prerelease == 'false'") {
-		problems = append(problems, "release.yml: the guard does not run for full releases")
+	if strings.Contains(guard, "if:") {
+		problems = append(problems, "release.yml: the guard must run for every tag")
 	}
 	for _, s := range []string{"MACOS_SIGN_P12", "MACOS_SIGN_PASSWORD", "MACOS_NOTARY_ISSUER_ID", "MACOS_NOTARY_KEY_ID", "MACOS_NOTARY_KEY"} {
 		if !strings.Contains(guard, "secrets."+s) {
 			problems = append(problems, "release.yml: the guard does not check "+s)
 		}
+	}
+	if !strings.Contains(guard, "*) echo \"::error::") {
+		problems = append(problems, "release.yml: the guard does not stop a partial set of secrets")
+	}
+	if !strings.Contains(release, `skip="--skip=homebrew"`) {
+		problems = append(problems, "release.yml: the cask is not skipped without macOS binaries")
 	}
 	return problems
 }
@@ -91,5 +115,16 @@ func TestMacOSReleasesAreNotarized(t *testing.T) {
 	old := "    hooks:\n      post:\n        install_steps: |\n          run \"/usr/bin/xattr\", args: [\"-d\", \"com.apple.quarantine\", \"acog\"]\n"
 	if p := macOSTrustProblems(old, "- name: goreleaser release\n"); len(p) < 3 {
 		t.Errorf("old configuration not caught: %v", p)
+	}
+	gr, rel := read("../../.goreleaser.yaml"), read("../../.github/workflows/release.yml")
+	// An unsigned darwin build in the main build must be caught.
+	unsigned := strings.Replace(gr, "goos: [linux, windows]", "goos: [linux, darwin, windows]", 1)
+	if unsigned == gr || len(macOSTrustProblems(unsigned, rel)) == 0 {
+		t.Error("a darwin target in the unsigned build was not caught")
+	}
+	// A guard that lets a partial set of secrets through must be caught.
+	partial := strings.Replace(rel, `*) echo "::error::`, `*) echo "::warning::`, 1)
+	if partial == rel || len(macOSTrustProblems(gr, partial)) == 0 {
+		t.Error("a guard that allows some of the secrets was not caught")
 	}
 }
