@@ -241,6 +241,14 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
    limitations under the License.
 ```
 
+### github.com/aws/aws-sdk-go-v2 v1.51.2: NOTICE.txt
+
+```
+AWS SDK for Go
+Copyright 2015 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+Copyright 2014-2015 Stripe, Inc.
+```
+
 ## github.com/aws/aws-sdk-go-v2/config v1.34.3
 
 ```
@@ -2903,6 +2911,12 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
       defend, and hold each Contributor harmless for any liability
       incurred by, or claims asserted against, such Contributor by reason
       of your accepting any such warranty or additional liability.
+```
+
+### github.com/aws/smithy-go v1.32.0: NOTICE
+
+```
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 ```
 
 ## github.com/danieljoos/wincred v1.2.3

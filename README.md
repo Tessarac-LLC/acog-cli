@@ -123,7 +123,8 @@ other programs you run can read keychain items created this way. See
 Every archive, package and checksum file on a release has a
 [Sigstore](https://www.sigstore.dev/) signature bundle (`<file>.sigstore.json`) and a
 SLSA provenance attestation (`<file>.provenance.sigstore.json`), both signed by this
-repository's release workflow. With [cosign](https://github.com/sigstore/cosign):
+repository's release workflow. With [cosign](https://github.com/sigstore/cosign) 3.0 or
+later (earlier versions cannot read the bundle format or the image signatures):
 
 ```bash
 v=0.1.0   # the release you downloaded

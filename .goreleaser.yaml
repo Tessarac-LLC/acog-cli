@@ -12,6 +12,12 @@ version: 2
 
 project_name: acog
 
+# Pick the tag being released even when an rc tag points at the same commit
+# (git sorts v1.0.0-rc.1 above v1.0.0 without this); the workflow also sets
+# GORELEASER_CURRENT_TAG.
+git:
+  prerelease_suffix: "-"
+
 builds:
   - id: acog
     main: ./cmd/acog

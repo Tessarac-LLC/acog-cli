@@ -135,9 +135,9 @@ func TestRotatedRefreshStoreFailureDoesNotEndGrant(t *testing.T) {
 	if len(logs) == 0 || !strings.Contains(logs[0], "owner-only file") {
 		t.Fatalf("the user was not told where the token went: %q", logs)
 	}
-	if ents, _ := os.ReadDir(fb); len(ents) != 1 {
-		t.Fatalf("fallback files: %v", ents)
-	} else if fi, _ := os.Stat(filepath.Join(fb, ents[0].Name())); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+	if files := tokens.FallbackFiles(fb, "p"); len(files) != 1 {
+		t.Fatalf("fallback files: %v", files)
+	} else if fi, _ := os.Stat(files[0]); runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("fallback file mode %v", fi.Mode().Perm())
 	}
 	// The keychain works again: the next process stores the token there and
@@ -148,8 +148,8 @@ func TestRotatedRefreshStoreFailureDoesNotEndGrant(t *testing.T) {
 	if _, err := proc().Fetch(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if ents, _ := os.ReadDir(fb); len(ents) != 0 {
-		t.Fatalf("fallback file left after the keychain recovered: %v", ents)
+	if files := tokens.FallbackFiles(fb, "p"); len(files) != 0 {
+		t.Fatalf("fallback file left after the keychain recovered: %v", files)
 	}
 	g := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
 	if _, err := g.Fetch(context.Background()); err != nil {
@@ -448,10 +448,83 @@ func TestLooseFallbackFileIgnored(t *testing.T) {
 	e.login(t)
 	fb := t.TempDir()
 	k, _ := tokens.LoadDeviceKey(e.store, "p")
-	p := filepath.Join(fb, "p-"+gwclient.NewDPoP(k).Thumbprint()+".refresh-token")
+	_ = os.MkdirAll(filepath.Join(fb, "p"), 0o700)
+	p := filepath.Join(fb, "p", gwclient.NewDPoP(k).Thumbprint()+".refresh-token")
 	_ = os.WriteFile(p, []byte("acog_grt_planted"), 0o644)
 	_ = os.Chmod(p, 0o644)
 	if got := tokens.LiveRefreshToken(e.store, "p", fb); got == "acog_grt_planted" {
 		t.Fatal("a world-readable fallback file was trusted")
+	}
+}
+
+// Round-4 finding 1: one profile's logout never touches another profile's
+// fallback token, even when one name is a prefix of the other.
+func TestFallbackCleanupIsPerProfile(t *testing.T) {
+	fb := t.TempDir()
+	for _, prof := range []string{"a", "a-b"} {
+		_ = os.MkdirAll(filepath.Join(fb, prof), 0o700)
+		_ = os.WriteFile(filepath.Join(fb, prof, "JKT.refresh-token"), []byte("acog_grt_"+prof), 0o600)
+	}
+	if err := tokens.ClearFallback(fb, "a"); err != nil {
+		t.Fatal(err)
+	}
+	if got := tokens.FallbackFiles(fb, "a-b"); len(got) != 1 {
+		t.Fatal("clearing profile a deleted profile a-b's fallback token")
+	}
+	if got := tokens.FallbackFiles(fb, "a"); len(got) != 0 {
+		t.Fatal("profile a's fallback token not cleared")
+	}
+}
+
+// Round-4 finding 2: a login that cannot take the profile lock leaves the
+// existing sign-in untouched (and ends only the grant it just obtained).
+func TestLoginLockFailureKeepsExistingSignin(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	before, _ := e.store.Get(tokens.RefreshItem("p"))
+	busy := func(func() error) error { return errors.New("profile busy") }
+	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store,
+		Resource: e.gw.GatewayURL(), OpenBrowser: browser(t), Timeout: 10 * time.Second, Lock: busy})
+	if err == nil {
+		t.Fatal("login reported success without the lock")
+	}
+	after, aerr := e.store.Get(tokens.RefreshItem("p"))
+	if aerr != nil || string(after) != string(before) {
+		t.Fatalf("existing sign-in changed by a login that never took the lock: %v", aerr)
+	}
+	f := &tokens.SigninFetcher{Profile: "p", Store: e.store, Client: e.cl}
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatalf("existing sign-in no longer works: %v", err)
+	}
+	revoked := 0
+	for _, id := range e.gw.GrantIDs() {
+		if e.gw.GrantRevoked(id) {
+			revoked++
+		}
+	}
+	if revoked != 1 {
+		t.Fatalf("want only the new, unstored grant ended; %d revoked", revoked)
+	}
+}
+
+// Round-4 finding 12 (N1): re-login deletes the old sign-in's fallback file.
+func TestReLoginClearsOldFallback(t *testing.T) {
+	e := setup(t)
+	e.login(t)
+	fb := t.TempDir()
+	fs := &flakyStore{Store: e.store, fail: true}
+	f := &tokens.SigninFetcher{Profile: "p", Store: fs, Client: e.cl, FallbackDir: fb}
+	if _, err := f.Fetch(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(tokens.FallbackFiles(fb, "p")) != 1 {
+		t.Fatal("setup: no fallback file")
+	}
+	if _, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, FallbackDir: fb,
+		Resource: e.gw.GatewayURL(), OpenBrowser: browser(t), Timeout: 10 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if got := tokens.FallbackFiles(fb, "p"); len(got) != 0 {
+		t.Fatalf("old sign-in's fallback token left after re-login: %v", got)
 	}
 }

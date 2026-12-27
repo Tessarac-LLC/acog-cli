@@ -171,7 +171,9 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 	if err != nil {
 		return nil, err
 	}
+	stored := false // whether the locked store phase ran (and may have changed state)
 	err = withLock(o.Lock, func() error {
+		stored = true
 		// Best effort: end the grant this login replaces, at the gateway that
 		// issued it, with its own device key.
 		if old := tokens.LiveRefreshToken(o.Store, o.Profile, o.FallbackDir); old != "" {
@@ -205,12 +207,17 @@ func Login(ctx context.Context, o Options) (*gwclient.TokenResponse, error) {
 	})
 	if err != nil {
 		// The new grant could not be stored: end it rather than leave it live
-		// and unreachable for its lifetime, and remove what was written.
+		// and unreachable for its lifetime.
 		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		_ = o.Client.Revoke(rctx, dpop, t.RefreshToken)
 		cancel()
-		for _, item := range []string{tokens.RefreshItem(o.Profile), tokens.DeviceKeyItem(o.Profile), tokens.GatewayItem(o.Profile)} {
-			_ = o.Store.Delete(item)
+		if stored {
+			// The store phase ran and may have half-written the new sign-in:
+			// remove it. If the lock was never taken, nothing was touched and
+			// the existing sign-in stays as it was.
+			for _, item := range []string{tokens.RefreshItem(o.Profile), tokens.DeviceKeyItem(o.Profile), tokens.GatewayItem(o.Profile)} {
+				_ = o.Store.Delete(item)
+			}
 		}
 		return nil, err
 	}

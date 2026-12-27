@@ -34,8 +34,16 @@ env:
   STAGING: ghcr.io/tessarac-llc/acog-staging
 
 jobs:
+  # The full CI suite (tests on Linux, Windows and macOS, govulncheck, gitleaks,
+  # semgrep, image scan, license check) gates every release.
+  ci:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+
   verify:
     name: release / verify
+    needs: ci
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -60,8 +68,10 @@ jobs:
         run: |
           echo "started=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
           if [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
-              { echo "::error::release $TAG is not on main"; exit 1; }
+            # A release is the current tip of main: an old commit cannot be
+            # tagged with a high version and become `latest`.
+            [ "$GITHUB_SHA" = "$(git rev-parse origin/main)" ] ||
+              { echo "::error::release $TAG is not the tip of main"; exit 1; }
             echo "prerelease=false" >> "$GITHUB_OUTPUT"
           elif [[ "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+)$ ]]; then
             git merge-base --is-ancestor "$GITHUB_SHA" origin/main ||
@@ -72,14 +82,6 @@ jobs:
             echo "::error::$TAG is neither vX.Y.Z nor vX.Y.Z-rc.N"; exit 1
           fi
           echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: tests
-        env:
-          ACOG_SECRET_STORE: file
-        run: go test -race -count=1 ./...
 
   binaries:
     name: release / binaries
@@ -123,6 +125,8 @@ jobs:
           # Pre-releases never push the cask (skip_upload: auto); the template still needs a value.
           TAP_GITHUB_TOKEN: ${{ steps.tap.outputs.token || 'unused-for-prereleases' }}
           STARTED_ON: ${{ needs.verify.outputs.started }}
+          # Release exactly the pushed tag, even if an rc tag shares the commit.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
         run: goreleaser release --clean
 
   image:
@@ -132,6 +136,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: release
+    # One image publish at a time across all tags, so two releases cannot race
+    # on `latest`.
+    concurrency:
+      group: release-image
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write # stage the image in ghcr.io before it is scanned
@@ -197,22 +206,43 @@ jobs:
             echo "== $p"
             trivy image --platform "$p" --exit-code 1 --severity MEDIUM,HIGH,CRITICAL --ignore-unfixed "$STAGED"
           done
-      - name: publish sha, version and latest tags
+      # Order: copy to the commit tag, sign and attest that digest, and only
+      # then add the version and `latest` tags, so no unsigned image is ever
+      # reachable by a version name. Every registry lookup fails closed: only
+      # a definite "not found" counts as absent.
+      - name: publish by digest, sign and attest
         env:
           STAGED: ${{ steps.build.outputs.staged }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          VERSION: ${{ needs.verify.outputs.version }}
+          STARTED_ON: ${{ needs.verify.outputs.started }}
+        run: |
+          set -euo pipefail
+          sha8="${GITHUB_SHA:0:8}"
+          if out="$(crane digest "$IMAGE:$VERSION" 2>&1)"; then
+            [ "$out" = "$DIGEST" ] || { echo "::error::$IMAGE:$VERSION already exists with $out (version tags are immutable)"; exit 1; }
+          elif ! grep -qE 'MANIFEST_UNKNOWN|NAME_UNKNOWN|404' <<<"$out"; then
+            echo "::error::cannot check $IMAGE:$VERSION: $out"; exit 1
+          fi
+          crane copy "$STAGED" "$IMAGE:$sha8"
+          [ "$(crane digest "$IMAGE:$sha8")" = "$DIGEST" ] || { echo "::error::published digest differs from the scanned one"; exit 1; }
+          cosign sign --yes "$IMAGE@$DIGEST"
+          slsapredicate > "$RUNNER_TEMP/predicate.json"
+          cosign attest --yes --type slsaprovenance1 --predicate "$RUNNER_TEMP/predicate.json" "$IMAGE@$DIGEST"
+          cosign verify "$IMAGE@$DIGEST" \
+            --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+      - name: version and latest tags
+        env:
           DIGEST: ${{ steps.build.outputs.digest }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
           sha8="${GITHUB_SHA:0:8}"
-          # Version tags are immutable: an existing tag must already be this digest.
-          if existing="$(crane digest "$IMAGE:$VERSION" 2>/dev/null)"; then
-            [ "$existing" = "$DIGEST" ] || { echo "::error::$IMAGE:$VERSION already exists with $existing"; exit 1; }
-          fi
-          crane copy "$STAGED" "$IMAGE:$sha8"
           crane tag "$IMAGE@$DIGEST" "$VERSION"
-          [ "$(crane digest "$IMAGE:$VERSION")" = "$DIGEST" ] || { echo "::error::published digest differs"; exit 1; }
-          highest="$( (crane ls "$IMAGE"; echo "$VERSION") | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
+          [ "$(crane digest "$IMAGE:$VERSION")" = "$DIGEST" ] || { echo "::error::$VERSION does not point at the signed digest"; exit 1; }
+          tags="$(crane ls "$IMAGE")" || { echo "::error::cannot list $IMAGE tags; latest not moved"; exit 1; }
+          highest="$(printf '%s\n%s\n' "$tags" "$VERSION" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)"
           if [ "$highest" = "$VERSION" ]; then
             crane tag "$IMAGE@$DIGEST" latest
             echo "latest -> $VERSION"
@@ -220,15 +250,3 @@ jobs:
             echo "latest stays on $highest"
           fi
           echo "published $IMAGE@$DIGEST as $sha8 and $VERSION" >> "$GITHUB_STEP_SUMMARY"
-      - name: sign and attest
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-          STARTED_ON: ${{ needs.verify.outputs.started }}
-        run: |
-          set -euo pipefail
-          cosign sign --yes "$IMAGE@$DIGEST"
-          slsapredicate > "$RUNNER_TEMP/predicate.json"
-          cosign attest --yes --type slsaprovenance1 --predicate "$RUNNER_TEMP/predicate.json" "$IMAGE@$DIGEST"
-          cosign verify "$IMAGE@$DIGEST" \
-            --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_WORKFLOW_REF" \
-            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null

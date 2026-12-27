@@ -4,18 +4,22 @@
 # it works the same when the repository is public (pull requests from forks
 # get a read-only token and no secrets). Every tool is pinned: actions by
 # commit SHA, downloads by SHA-256 (ci/install-tools.sh), images by digest,
-# Go tools through the Go checksum database.
+# Go tools through the Go checksum database. The semgrep rule packs and the
+# trivy vulnerability database are fetched current on purpose, so new
+# findings fail the build.
 name: ci
 
 on:
   push:
     branches: [main, develop]
   pull_request:
+  # release.yml runs this whole suite on the tagged commit before publishing.
+  workflow_call:
 
 permissions: {}
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow_ref }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:

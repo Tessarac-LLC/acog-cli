@@ -458,13 +458,23 @@ enrolment, ` + "`acog token --source registered`" + ` signs in with the host key
 			if p.Source != "" && p.Source != "registered" {
 				return fmt.Errorf("profile %q uses --source %s; enrol with its own profile (for example --profile host) so the two do not replace each other", name, p.Source)
 			}
-			if ss, serr := a.store(); serr == nil {
-				if _, gerr := ss.Get(tokens.RefreshItem(name)); gerr == nil {
-					return fmt.Errorf("profile %q holds a sign-in; enrol with its own profile (for example --profile host)", name)
-				}
-			}
 			var st *tokens.RegState
 			err = a.withProfileLock(ctx, name, func() error {
+				// Fail closed: a profile that holds a sign-in (in the store or in
+				// a fallback file), or whose store cannot be checked, is refused.
+				if len(tokens.FallbackFiles(tokens.SigninFallbackDir(a.Dirs.Config), name)) > 0 {
+					return fmt.Errorf("profile %q holds a sign-in; enrol with its own profile (for example --profile host)", name)
+				}
+				ss, serr := a.store()
+				if serr != nil {
+					return fmt.Errorf("cannot check whether profile %q holds a sign-in (%v); enrol with its own profile (for example --profile host)", name, serr)
+				}
+				if _, gerr := ss.Get(tokens.RefreshItem(name)); !errors.Is(gerr, secrets.ErrNotFound) {
+					if gerr == nil {
+						return fmt.Errorf("profile %q holds a sign-in; enrol with its own profile (for example --profile host)", name)
+					}
+					return fmt.Errorf("cannot check whether profile %q holds a sign-in (%v)", name, gerr)
+				}
 				var e error
 				st, e = tokens.Enroll(ctx, a.Dirs, name, cl, code, time.Now())
 				return e

@@ -436,7 +436,7 @@ func TestEnrolValidatesIdsAndStatusIsClean(t *testing.T) {
 	dir := filepath.Join(h.dirs.Config, "registered", "default")
 	_ = os.MkdirAll(dir, 0o700)
 	_ = os.WriteFile(filepath.Join(dir, "state.json"),
-		[]byte(`{"lineage_id":"lin_\u001b]8;;https://evil.example\u0007x","federation_rule_id":"fdr_\u001b[2J","kid":"abcdefghijk"}`), 0o600)
+		[]byte(`{"lineage_id":"lin_\u001b]8;;https://evil.example\u0007x","federation_rule_id":"fdr_\u001b[2J","kid":"abcdefghijk","gateway":"https://g.example/\u001b[2J"}`), 0o600)
 	_, out, _ := h.run(t, "", "status")
 	if strings.ContainsAny(out, "\x1b\x07") {
 		t.Fatalf("status printed control characters: %q", out)
@@ -460,5 +460,19 @@ func TestEnrolRefusesSigninProfile(t *testing.T) {
 	code, _, errOut = h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--profile", "host", "--gateway", h.gw.GatewayURL(), "--code", "-")
 	if code != 0 {
 		t.Fatalf("enrol on a fresh profile: %s", errOut)
+	}
+}
+
+// Round-4 finding 13: the enrol refusal fails closed (a fallback-only sign-in
+// counts) and is checked under the profile lock.
+func TestEnrolRefusesFallbackOnlySignin(t *testing.T) {
+	h := newHarness(t)
+	h.run(t, "", "configure", "--gateway", h.gw.GatewayURL(), "--default")
+	d := filepath.Join(h.dirs.Config, "signin", "default")
+	_ = os.MkdirAll(d, 0o700)
+	_ = os.WriteFile(filepath.Join(d, "JKT.refresh-token"), []byte("acog_grt_x"), 0o600)
+	code, _, errOut := h.run(t, h.gw.NewEnrollmentCode("fdr_reg9aaaaaaaaaaaaaaaaaa")+"\n", "enroll", "--code", "-")
+	if code == 0 || !strings.Contains(errOut, "holds a sign-in") {
+		t.Fatalf("enrolled over a fallback-only sign-in: %d %s", code, errOut)
 	}
 }

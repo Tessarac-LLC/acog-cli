@@ -378,3 +378,25 @@ func TestTransientConfirmKeepsPendingKey(t *testing.T) {
 		t.Fatal("did not converge on the server's key")
 	}
 }
+
+// Round-4 finding 12 (N3, N4): the enrol answer must name the code's rule and
+// an https audience.
+func TestEnrolRefusesWrongRuleOrAudience(t *testing.T) {
+	for name, set := range map[string]func(*fakegw.Server){
+		"other rule":    func(s *fakegw.Server) { s.EnrollRule = "fdr_otheraaaaaaaaaaaaaaaaa" },
+		"http audience": func(s *fakegw.Server) { s.EnrollAudience = "http://acog.example/gateway/o/org_test" },
+		"no host":       func(s *fakegw.Server) { s.EnrollAudience = "https:///gateway" },
+		"control chars": func(s *fakegw.Server) { s.EnrollAudience = "https://acog.example/\x1b[2J" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.gw.Set(set)
+			if _, err := Enroll(context.Background(), f.dirs, "p", f.cl, f.gw.NewEnrollmentCode(regRule), f.clk.Now()); err == nil {
+				t.Fatal("accepted")
+			}
+			if _, err := os.Stat(filepath.Join(f.dirs.Config, "registered", "p", "state.json")); err == nil {
+				t.Fatal("state written for a refused enrolment")
+			}
+		})
+	}
+}

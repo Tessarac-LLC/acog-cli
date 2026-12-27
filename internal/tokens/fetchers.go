@@ -125,8 +125,10 @@ func (s *SigninFetcher) log(m string) {
 // the only live refresh token.
 func SigninFallbackDir(configDir string) string { return filepath.Join(configDir, "signin") }
 
+// Each profile's fallback files live in their own directory, so one
+// profile's cleanup can never match another's (profile names may contain "-").
 func fallbackFile(dir, profile, jkt string) string {
-	return filepath.Join(dir, profile+"-"+jkt+".refresh-token")
+	return filepath.Join(dir, profile, jkt+".refresh-token")
 }
 
 func readFallbackFile(p string) string {
@@ -160,7 +162,7 @@ func FallbackFiles(fallbackDir, profile string) []string {
 	if fallbackDir == "" {
 		return nil
 	}
-	m, _ := filepath.Glob(filepath.Join(fallbackDir, profile+"-*.refresh-token"))
+	m, _ := filepath.Glob(filepath.Join(fallbackDir, profile, "*.refresh-token"))
 	return m
 }
 
