@@ -401,26 +401,6 @@ func TestNoEmailSignInGoesToDeviceFlow(t *testing.T) {
 	}
 }
 
-// A gateway that answers access_denied for an organization given up front
-// gets a clear way forward instead of a raw error.
-func TestOrganisationGivenAccessDenied(t *testing.T) {
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if strings.HasSuffix(r.URL.Path, "/login/email") {
-			_, _ = io.WriteString(w, `{"login_id":"lgn_x","expires_in":600}`)
-			return
-		}
-		w.WriteHeader(400)
-		_, _ = io.WriteString(w, `{"error":"access_denied"}`)
-	}))
-	defer gw.Close()
-	_, err := Login(context.Background(), Options{Profile: "p", Client: gwclient.New(gw.URL, "t"), Store: secrets.Files{Dir: t.TempDir()},
-		Email: devEmail, OrgID: "org_x", Out: io.Discard, In: &terminal{answers: []func() string{typed("123456")}}})
-	if err == nil || !strings.Contains(err.Error(), "you cannot use the gateway with organization org_x: run `acog login --org <another>`") {
-		t.Fatalf("got %v", err)
-	}
-}
-
 func deviceOpts(e *env, o io.Writer) Options {
 	return Options{Profile: "p", Client: e.cl, Store: e.store, Device: true, Out: o}
 }

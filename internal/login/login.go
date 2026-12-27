@@ -252,11 +252,6 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 			// console's own sign-in on the approval page handles each.
 			o.say("Your account finishes signing in on a web page (for example, your organization uses SSO). Continuing with device sign-in.\n")
 			return deviceLogin(ctx, o, dpop)
-		case "access_denied":
-			if req.OrgID != "" {
-				return nil, fmt.Errorf("you cannot use the gateway with organization %s: run `acog login --org <another>`, or with ACOG_ORGANIZATION_ID and the profile's organization unset to choose from a list", gwclient.Clean(req.OrgID))
-			}
-			return nil, fmt.Errorf("sign-in failed: %w", err)
 		case "invalid_grant":
 			wrong++
 			if wrong >= maxWrong || strings.Contains(lr.Err.Description, "too many attempts") {
