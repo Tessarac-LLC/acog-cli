@@ -94,6 +94,8 @@ type Server struct {
 	// as when the identity service accepted it but the gateway failed to
 	// record that (codes are single use).
 	BusyAfterUse bool
+	// DenyReason is the error_description of a denied device poll ("" sends none).
+	DenyReason string
 	// NoEmailLogin models a gateway without email sign-in (self-host): every
 	// address gets sso_required.
 	NoEmailLogin bool
@@ -924,7 +926,7 @@ func (s *Server) deviceToken(w http.ResponseWriter, r *http.Request, f url.Value
 	case !s.Now().Before(d.expires):
 		oauthErr(w, 400, "expired_token", "")
 	case d.denied:
-		oauthErr(w, 400, "access_denied", "")
+		oauthErr(w, 400, "access_denied", s.DenyReason)
 	case s.SlowDownNext:
 		s.SlowDownNext = false
 		oauthErr(w, 400, "slow_down", "")

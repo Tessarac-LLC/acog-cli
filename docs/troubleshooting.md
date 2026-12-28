@@ -39,7 +39,7 @@ Text in angle brackets (`<…>`) stands for a value in the real message.
 | `Or open <url>` | The same page with the code already filled in. |
 | `Only approve this code on the page if you started this sign-in yourself.` | Someone who sends you a code and asks you to approve it is trying to sign in as you. Approve only a code your own terminal printed. |
 | `Waiting for approval (the code expires in <n> minutes)...` | `acog` checks every few seconds until you approve, deny or the code expires. Press Ctrl-C to stop. |
-| `the sign-in was denied on the approval page` | Someone chose Deny on the page. Run `acog login` again if that was a mistake. |
+| `the sign-in was not approved: it was denied on the approval page, or …` | Someone chose Deny on the page, or the approval page's sign-in step finished as a different person or in a different organization than the one picked (with more than one organization, sign in to the one you picked). Any reason the gateway gave is shown in brackets. Run `acog login` again. |
 | `the code expired before it was approved: run `acog login` again` | Device codes last 10 minutes. |
 | `no answer on standard input: run `acog login` in a terminal, or pass --email and type the code when asked (or use --device)` | `acog login` asks questions, but its standard input was closed (for example, it ran from a script). Run it in a terminal, or use `acog login --device`, which asks nothing. Machines that run without a person should not sign in as one: use workload identity (`--source github-actions`, `k8s:…`, …) or `acog enroll`. |
 | `could not start sign-in: gateway answered 429 … (retry after <n>s)` | Too many sign-in requests from your address or for that email. Wait the time shown. |

@@ -424,7 +424,7 @@ func deviceLogin(ctx context.Context, o *Options, dpop *gwclient.DPoP) (*gwclien
 		case gwclient.IsCode(err, "slow_down"):
 			interval += 5 * time.Second
 		case gwclient.IsCode(err, "access_denied"):
-			return nil, errors.New("the sign-in was denied on the approval page")
+			return nil, deviceDenied(err)
 		case gwclient.IsCode(err, "expired_token"):
 			return nil, errors.New("the code expired before it was approved: run `acog login` again")
 		case gwclient.Retryable(err):
@@ -521,4 +521,17 @@ func Logout(ctx context.Context, profile, userAgent string, st secrets.Store, fa
 		return confirmed, fmt.Errorf("delete the fallback refresh token: %w", err)
 	}
 	return confirmed, nil
+}
+
+// deviceDenied explains an access_denied poll. The gateway answers it both
+// when someone pressed Deny and when the approval page's sign-in step did not
+// finish as the approver in the chosen organization, so the message names
+// both, plus the gateway's own reason when it gave one.
+func deviceDenied(err error) error {
+	msg := "the sign-in was not approved: it was denied on the approval page, or the sign-in there did not finish as you in the organization you picked"
+	var e *gwclient.Error
+	if errors.As(err, &e) && e.Description != "" {
+		msg += " (gateway: " + e.Description + ")"
+	}
+	return errors.New(msg)
 }

@@ -604,7 +604,11 @@ func TestDeviceFlowSlowDownWidensInterval(t *testing.T) {
 
 func TestDeviceFlowDeniedAndExpired(t *testing.T) {
 	for name, act := range map[string]func(*fakegw.Server){
-		"the sign-in was denied on the approval page":                     func(g *fakegw.Server) { g.DenyDevice(g.LastUserCode()) },
+		"the sign-in was not approved: it was denied on the approval page, or the sign-in there did not finish as you in the organization you picked": func(g *fakegw.Server) { g.DenyDevice(g.LastUserCode()) },
+		"the sign-in was not approved: it was denied on the approval page, or the sign-in there did not finish as you in the organization you picked (gateway: the sign-in finished in another organization)": func(g *fakegw.Server) {
+			g.DenyReason = "the sign-in finished in another organization"
+			g.DenyDevice(g.LastUserCode())
+		},
 		"the code expired before it was approved: run `acog login` again": func(g *fakegw.Server) { g.ExpireDevices() },
 	} {
 		t.Run(name, func(t *testing.T) {
