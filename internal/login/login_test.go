@@ -172,7 +172,7 @@ func TestWrongCodeThenRight(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(o.String(), "That code is wrong or has expired.") {
+	if !strings.Contains(o.String(), "That code is wrong or has expired. If you got more than one email, use the code in the newest one.") {
 		t.Fatalf("no wrong-code message:\n%s", o.String())
 	}
 }

@@ -325,7 +325,7 @@ func emailLogin(ctx context.Context, o *Options, p *prompter, dpop *gwclient.DPo
 				// again cannot work.
 				o.say("That code is wrong or has expired, or was used up while the service was busy. If you typed it correctly, press Ctrl-C and run `acog login` again for a new code.\n")
 			} else {
-				o.say("That code is wrong or has expired.\n")
+				o.say("That code is wrong or has expired. If you got more than one email, use the code in the newest one.\n")
 			}
 			if err := askCode(); err != nil {
 				return nil, err
