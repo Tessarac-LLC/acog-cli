@@ -11,7 +11,6 @@ import (
 
 	"github.com/Tessarac-LLC/acog-cli/internal/cli"
 	"github.com/Tessarac-LLC/acog-cli/internal/config"
-	"github.com/Tessarac-LLC/acog-cli/internal/login"
 	"github.com/Tessarac-LLC/acog-cli/internal/sources"
 )
 
@@ -23,7 +22,7 @@ func main() {
 	}
 	app := &cli.App{
 		Stdout: os.Stdout, Stderr: os.Stderr, Stdin: os.Stdin,
-		Dirs: dirs, SourceEnv: sources.DefaultEnv(), OpenBrowser: login.OpenBrowser,
+		Dirs: dirs, SourceEnv: sources.DefaultEnv(),
 		Exec: cli.ExecProcess,
 	}
 	os.Exit(app.Run(context.Background(), os.Args[1:]))

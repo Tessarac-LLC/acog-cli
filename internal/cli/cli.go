@@ -37,7 +37,6 @@ type App struct {
 	Stdin          io.Reader
 	Dirs           config.Dirs
 	SourceEnv      sources.Env
-	OpenBrowser    func(string) error
 	// Exec replaces the process (Unix) or runs the child (Windows).
 	Exec func(path string, argv []string, env []string) error
 

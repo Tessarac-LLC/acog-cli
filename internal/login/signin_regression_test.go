@@ -209,8 +209,7 @@ func TestReLoginElsewhereRevokesAtOldGateway(t *testing.T) {
 	oldGrant := e.gw.GrantIDs()[0]
 	gwB := fakegw.New()
 	defer gwB.Close()
-	if _, err := Login(context.Background(), Options{Profile: "p", Client: gwclient.New(gwB.GatewayURL(), "t"), Store: e.store,
-		Resource: gwB.GatewayURL(), OpenBrowser: browser(t), Timeout: 10 * time.Second}); err != nil {
+	if _, err := Login(context.Background(), emailOpts(gwB, gwclient.New(gwB.GatewayURL(), "t"), e.store)); err != nil {
 		t.Fatal(err)
 	}
 	if !e.gw.GrantRevoked(oldGrant) {
@@ -248,8 +247,7 @@ func TestLoginDuringRefreshKeepsNewSignin(t *testing.T) {
 	loginDone := make(chan error, 1)
 	hs := &hookStore{Store: e.store, hook: func() {
 		go func() {
-			_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store,
-				Resource: e.gw.GatewayURL(), OpenBrowser: browser(t), Timeout: 10 * time.Second, Lock: e.lockFn})
+			_, err := Login(context.Background(), withLockOpt(emailOpts(e.gw, e.cl, e.store), e.lockFn))
 			loginDone <- err
 		}()
 		time.Sleep(300 * time.Millisecond) // login reaches its locked section
@@ -288,9 +286,7 @@ func TestPartialLoginWriteNeverPairsWithOldGateway(t *testing.T) {
 			e.login(t) // signed in to A
 			gwB := fakegw.New()
 			defer gwB.Close()
-			_, err := Login(context.Background(), Options{Profile: "p", Client: gwclient.New(gwB.GatewayURL(), "t"),
-				Store: &failItem{Store: e.store, item: failing}, Resource: gwB.GatewayURL(),
-				OpenBrowser: browser(t), Timeout: 10 * time.Second})
+			_, err := Login(context.Background(), emailOpts(gwB, gwclient.New(gwB.GatewayURL(), "t"), &failItem{Store: e.store, item: failing}))
 			if err == nil {
 				t.Fatal("login reported success despite a failed write")
 			}
@@ -486,8 +482,7 @@ func TestLoginLockFailureKeepsExistingSignin(t *testing.T) {
 	e.login(t)
 	before, _ := e.store.Get(tokens.RefreshItem("p"))
 	busy := func(func() error) error { return errors.New("profile busy") }
-	_, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store,
-		Resource: e.gw.GatewayURL(), OpenBrowser: browser(t), Timeout: 10 * time.Second, Lock: busy})
+	_, err := Login(context.Background(), withLockOpt(emailOpts(e.gw, e.cl, e.store), busy))
 	if err == nil {
 		t.Fatal("login reported success without the lock")
 	}
@@ -523,8 +518,7 @@ func TestReLoginClearsOldFallback(t *testing.T) {
 	if len(tokens.FallbackFiles(fb, "p")) != 1 {
 		t.Fatal("setup: no fallback file")
 	}
-	if _, err := Login(context.Background(), Options{Profile: "p", Client: e.cl, Store: e.store, FallbackDir: fb,
-		Resource: e.gw.GatewayURL(), OpenBrowser: browser(t), Timeout: 10 * time.Second}); err != nil {
+	if _, err := Login(context.Background(), withFallbackOpt(emailOpts(e.gw, e.cl, e.store), fb)); err != nil {
 		t.Fatal(err)
 	}
 	if got := tokens.FallbackFiles(fb, "p"); len(got) != 0 {
