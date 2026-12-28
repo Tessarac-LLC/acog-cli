@@ -150,11 +150,36 @@ func TestLoginTokenLogout(t *testing.T) {
 		t.Fatalf("status: %s", out)
 	}
 	code, _, errOut = h.run(t, "", "logout")
-	if code != 0 || !strings.Contains(errOut, "gateway ended the sign-in") {
+	if code != 0 || strings.TrimSpace(errOut) != logoutTold {
 		t.Fatalf("logout: %s", errOut)
+	}
+	// A revoke answer of 200 cannot prove the sign-in ended (RFC 7009), so the
+	// message must not claim it did.
+	if strings.Contains(errOut, "ended") {
+		t.Fatalf("logout claims more than a revoke answer proves: %s", errOut)
+	}
+	ids := h.gw.GrantIDs()
+	if len(ids) != 1 || !h.gw.GrantRevoked(ids[0]) {
+		t.Fatal("logout did not revoke the grant")
 	}
 	if code, _, _ := h.run(t, "", "token"); code == 0 {
 		t.Fatal("token still served after logout")
+	}
+}
+
+func TestLogoutGatewayUnreachable(t *testing.T) {
+	h := newHarness(t)
+	h.configure(t)
+	if code, _, errOut := h.login(t); code != 0 {
+		t.Fatalf("login: %s", errOut)
+	}
+	h.gw.Close()
+	code, _, errOut := h.run(t, "", "logout")
+	if code != 0 || strings.TrimSpace(errOut) != logoutNotTold {
+		t.Fatalf("logout with the gateway down: code %d stderr %q", code, errOut)
+	}
+	if _, out, _ := h.run(t, "", "status"); !strings.Contains(out, "signed in:      false") {
+		t.Fatalf("local credentials left after logout: %s", out)
 	}
 }
 

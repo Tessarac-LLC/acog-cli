@@ -117,7 +117,7 @@ Only approve a code that your own terminal printed: someone who sends you a code
 approve is trying to sign in as you.
 
 The sign-in is bound to a new device key that never leaves this machine (DPoP,
-RFC 9449). `acog logout` ends it at the gateway and deletes the local credentials.
+RFC 9449). `acog logout` deletes the local credentials and asks the gateway to end it.
 Signing in again replaces, and ends, the previous sign-in for that profile.
 
 ## Configuration

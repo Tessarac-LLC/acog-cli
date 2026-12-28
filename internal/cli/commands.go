@@ -159,7 +159,7 @@ func (a *App) logoutCmd() *cobra.Command {
 			}
 			ctx, cancel := withTimeout(cmd.Context(), 45*time.Second)
 			defer cancel()
-			var confirmed bool
+			var told bool
 			err = a.withProfileLockWait(ctx, name, 30*time.Second, func() error {
 				var lerr error
 				// Clear the cached token for the sign-in's own gateway as well as
@@ -168,7 +168,7 @@ func (a *App) logoutCmd() *cobra.Command {
 				if b, gerr := st.Get(tokens.GatewayItem(name)); gerr == nil {
 					gws = append(gws, string(b))
 				}
-				confirmed, lerr = login.Logout(ctx, name, a.userAgent(), st, tokens.SigninFallbackDir(a.Dirs.Config))
+				told, lerr = login.Logout(ctx, name, a.userAgent(), st, tokens.SigninFallbackDir(a.Dirs.Config))
 				for _, gw := range gws {
 					pp := p
 					pp.GatewayURL = gw
@@ -181,15 +181,24 @@ func (a *App) logoutCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			if confirmed {
-				fmt.Fprintln(a.Stderr, "Signed out; the gateway ended the sign-in.")
+			// A revoke answer cannot prove the sign-in ended: RFC 7009 has the
+			// gateway answer 200 for tokens it does not know too. Say only what
+			// this command knows.
+			if told {
+				fmt.Fprintln(a.Stderr, logoutTold)
 			} else {
-				fmt.Fprintln(a.Stderr, "Local credentials deleted. The gateway could not be told; the sign-in ends when its refresh token expires.")
+				fmt.Fprintln(a.Stderr, logoutNotTold)
 			}
 			return nil
 		},
 	}
 }
+
+// Messages `acog logout` prints; docs/troubleshooting.md quotes them.
+const (
+	logoutTold    = "Signed out on this machine: the local credentials are deleted and the gateway was asked to end the sign-in."
+	logoutNotTold = "Local credentials deleted. The gateway could not be told; the sign-in ends when its refresh token expires."
+)
 
 // tokenDeadline bounds `acog token` and `acog exec`: Codex's auth.command is
 // killed after timeout_ms (15 s recommended), so answer, or fail, before that.

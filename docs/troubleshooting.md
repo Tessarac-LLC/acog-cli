@@ -53,7 +53,7 @@ Text in angle brackets (`<…>`) stands for a value in the real message.
 
 | Message | Meaning and fix |
 |---|---|
-| `Signed out; the gateway ended the sign-in.` | Done: the refresh token no longer works anywhere and the local credentials are deleted. |
+| `Signed out on this machine: the local credentials are deleted and the gateway was asked to end the sign-in.` | Done. The gateway accepted the request, and for this machine's own credentials it ends the sign-in: the refresh token and any access token from it stop working everywhere. (The gateway gives the same answer to a token it does not know, so the CLI does not claim more than that.) |
 | `Local credentials deleted. The gateway could not be told; the sign-in ends when its refresh token expires.` | The gateway could not be reached. Nothing is left on this machine. |
 | `delete <item> from <location>: …`, `delete the fallback refresh token: …` | A local item could not be deleted. Delete it with your keychain tool, or delete the file named. |
 
