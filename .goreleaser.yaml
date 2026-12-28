@@ -1,0 +1,228 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Tessarac
+
+# acog release: binaries for Linux and Windows (amd64 + arm64), archives,
+# .deb/.rpm packages, a source archive, a SHA-256 checksum file, and winget
+# manifests that are generated but NOT submitted (skip_upload: true; submission
+# needs the owner's approval).
+#
+# macOS: the Homebrew formula (written by release.yml from ci/brew-formula.sh)
+# builds acog from the source archive on the user's Mac. Prebuilt macOS
+# binaries and the Homebrew cask are added only when the Developer ID signing
+# and notarization secrets are set (build `acog-darwin`); without them no
+# macOS binary is built, so none can ship unsigned.
+#
+# Every archive, package and the checksum file get a cosign keyless signature
+# bundle (<file>.sigstore.json) and a SLSA v1 provenance attestation
+# (<file>.provenance.sigstore.json), signed with the release workflow's GitHub
+# OIDC identity and uploaded to the same GitHub release. cosign and
+# slsapredicate are installed by the release job (.github/workflows/release.yml).
+version: 2
+
+project_name: acog
+
+# Pick the tag being released even when an rc tag points at the same commit
+# (git sorts v1.0.0-rc.1 above v1.0.0 without this); the workflow also sets
+# GORELEASER_CURRENT_TAG.
+git:
+  prerelease_suffix: "-"
+
+builds:
+  # The Homebrew formula (ci/brew-formula.sh) repeats these flags and ldflags;
+  # keep the two in step.
+  - id: acog
+    main: ./cmd/acog
+    binary: acog
+    env: &env
+      - CGO_ENABLED=0
+      - GOWORK=off
+    flags: &flags
+      - -trimpath
+    ldflags: &ldflags
+      - -s -w
+      - -X github.com/Tessarac-LLC/acog-cli/internal/cli.Version={{ .Version }}
+      - -X github.com/Tessarac-LLC/acog-cli/internal/cli.Commit={{ .FullCommit }}
+      - -X github.com/Tessarac-LLC/acog-cli/internal/cli.Date={{ .CommitDate }}
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos: [linux, windows]
+    goarch: [amd64, arm64]
+  # Built only when it can be signed and notarized (see `notarize`).
+  - id: acog-darwin
+    skip: '{{ not (isEnvSet "MACOS_SIGN_P12") }}'
+    main: ./cmd/acog
+    binary: acog
+    env: *env
+    flags: *flags
+    ldflags: *ldflags
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos: [darwin]
+    goarch: [amd64, arm64]
+
+archives:
+  - id: acog
+    ids: [acog]
+    name_template: "acog_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+    files: &files
+      - README.md
+      - LICENSE
+      - NOTICE
+      - THIRD_PARTY_LICENSES.md
+      - SECURITY.md
+      - docs/*
+  - id: acog-darwin
+    ids: [acog-darwin]
+    name_template: "acog_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    files: *files
+
+nfpms:
+  - id: packages
+    ids: [acog]
+    package_name: acog
+    file_name_template: "acog_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    vendor: Tessarac
+    homepage: https://tessarac.com
+    maintainer: Tessarac <support@tessarac.com>
+    description: Keyless credential helper and local proxy for the ACOG gateway.
+    license: Apache-2.0
+    formats: [deb, rpm]
+    contents:
+      - src: LICENSE
+        dst: /usr/share/doc/acog/LICENSE
+      - src: NOTICE
+        dst: /usr/share/doc/acog/NOTICE
+      - src: THIRD_PARTY_LICENSES.md
+        dst: /usr/share/doc/acog/THIRD_PARTY_LICENSES.md
+    bindir: /usr/bin
+    section: utils
+
+# The tagged source, for the Homebrew formula. Signed and attested like the
+# archives, and listed in the checksum file.
+source:
+  enabled: true
+  name_template: "acog_{{ .Version }}_source"
+  prefix_template: "acog-{{ .Version }}/"
+
+checksum:
+  name_template: "acog_{{ .Version }}_SHA256SUMS"
+  algorithm: sha256
+
+changelog:
+  disable: true
+
+# macOS binaries are signed with the Developer ID Application certificate and
+# notarized by Apple (GoReleaser runs this right after the build, so the
+# archives, checksums, cosign signatures and provenance all cover the notarized
+# binary). Without the secrets the darwin build is skipped (above).
+notarize:
+  macos:
+    - ids: [acog-darwin]
+      enabled: '{{ isEnvSet "MACOS_SIGN_P12" }}'
+      sign:
+        certificate: "{{ .Env.MACOS_SIGN_P12 }}"
+        password: "{{ .Env.MACOS_SIGN_PASSWORD }}"
+      notarize:
+        issuer_id: "{{ .Env.MACOS_NOTARY_ISSUER_ID }}"
+        key_id: "{{ .Env.MACOS_NOTARY_KEY_ID }}"
+        key: "{{ .Env.MACOS_NOTARY_KEY }}"
+        wait: true
+        timeout: 20m
+
+signs:
+  - id: sig-archive
+    artifacts: archive
+    cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args: ["sign-blob", "--yes", "--bundle", "${signature}", "${artifact}"]
+  - id: provenance-archive
+    artifacts: archive
+    cmd: ci/attest.sh
+    signature: "${artifact}.provenance.sigstore.json"
+    args: ["${artifact}", "${signature}"]
+  - id: sig-package
+    artifacts: package
+    cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args: ["sign-blob", "--yes", "--bundle", "${signature}", "${artifact}"]
+  - id: provenance-package
+    artifacts: package
+    cmd: ci/attest.sh
+    signature: "${artifact}.provenance.sigstore.json"
+    args: ["${artifact}", "${signature}"]
+  - id: sig-source
+    artifacts: source
+    cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args: ["sign-blob", "--yes", "--bundle", "${signature}", "${artifact}"]
+  - id: provenance-source
+    artifacts: source
+    cmd: ci/attest.sh
+    signature: "${artifact}.provenance.sigstore.json"
+    args: ["${artifact}", "${signature}"]
+  - id: sig-checksum
+    artifacts: checksum
+    cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args: ["sign-blob", "--yes", "--bundle", "${signature}", "${artifact}"]
+  - id: provenance-checksum
+    artifacts: checksum
+    cmd: ci/attest.sh
+    signature: "${artifact}.provenance.sigstore.json"
+    args: ["${artifact}", "${signature}"]
+
+release:
+  github:
+    owner: Tessarac-LLC
+    name: acog-cli
+  prerelease: auto
+  draft: false
+  footer: |
+    {{- if not (isEnvSet "MACOS_SIGN_P12") }}
+    ## macOS
+
+    This release has no prebuilt macOS binaries. Install with
+    `brew install tessarac-llc/tap/acog`, which builds acog from this release's
+    signed source archive on your Mac.
+    {{- end }}
+  # The prepared winget manifests (not submitted anywhere).
+  extra_files:
+    - glob: ./dist/winget/manifests/**/*.yaml
+
+# Only with the notarized darwin build: the cask has nothing to install otherwise.
+homebrew_casks:
+  - name: acog
+    ids: [acog-darwin]
+    repository:
+      owner: Tessarac-LLC
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.TAP_GITHUB_TOKEN }}"
+    directory: Casks
+    binaries: [acog]
+    homepage: https://github.com/Tessarac-LLC/acog-cli
+    description: Keyless credential helper and local proxy for the ACOG gateway
+    license: Apache-2.0
+    commit_msg_template: "acog {{ .Tag }}"
+    # Pre-releases (vX.Y.Z-rc.N) are for dev testing and never reach the tap.
+    skip_upload: auto
+
+winget:
+  - name: acog
+    ids: [acog]
+    publisher: Tessarac
+    publisher_url: https://tessarac.com
+    publisher_support_url: https://tessarac.com
+    package_identifier: Tessarac.Acog
+    short_description: Keyless credential helper and local proxy for the ACOG gateway
+    license: Apache-2.0
+    license_url: https://github.com/Tessarac-LLC/acog-cli/blob/main/LICENSE
+    homepage: https://tessarac.com
+    repository:
+      owner: Tessarac-LLC
+      name: winget-pkgs
+    # Generated into dist/winget, attached to the release, never submitted.
+    skip_upload: "true"
