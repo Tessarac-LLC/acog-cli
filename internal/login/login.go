@@ -499,28 +499,30 @@ func storeSignin(ctx context.Context, o *Options, key *ecdsa.PrivateKey, dpop *g
 }
 
 // Logout revokes the grant server-side (best effort, at the gateway that
-// issued it) and deletes local state. It reports whether the server confirmed
-// the revocation. Run it under the profile lock (see Options.Lock).
+// issued it) and deletes local state. It reports whether the gateway accepted
+// the revoke request. That does not prove the sign-in ended: RFC 7009 has the
+// gateway answer 200 for unknown tokens too. Run it under the profile lock
+// (see Options.Lock).
 func Logout(ctx context.Context, profile, userAgent string, st secrets.Store, fallbackDir string) (bool, error) {
-	confirmed := false
+	told := false
 	if rt := tokens.LiveRefreshToken(st, profile, fallbackDir); rt != "" {
 		gw, gerr := st.Get(tokens.GatewayItem(profile))
 		k, kerr := tokens.LoadDeviceKey(st, profile)
 		if gerr == nil && kerr == nil {
 			if gwclient.New(string(gw), userAgent).Revoke(ctx, gwclient.NewDPoP(k), rt) == nil {
-				confirmed = true
+				told = true
 			}
 		}
 	}
 	for _, item := range []string{tokens.RefreshItem(profile), tokens.DeviceKeyItem(profile), tokens.GatewayItem(profile)} {
 		if err := st.Delete(item); err != nil {
-			return confirmed, fmt.Errorf("delete %s from %s: %w", item, st.Location(), err)
+			return told, fmt.Errorf("delete %s from %s: %w", item, st.Location(), err)
 		}
 	}
 	if err := tokens.ClearFallback(fallbackDir, profile); err != nil {
-		return confirmed, fmt.Errorf("delete the fallback refresh token: %w", err)
+		return told, fmt.Errorf("delete the fallback refresh token: %w", err)
 	}
-	return confirmed, nil
+	return told, nil
 }
 
 // deviceDenied explains an access_denied poll. The gateway answers it both
